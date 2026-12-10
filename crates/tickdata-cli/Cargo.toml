@@ -1,0 +1,29 @@
+[package]
+name = "tickdata-cli"
+description = "Command-line access to configured tick data sources"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tickdata"
+path = "src/main.rs"
+
+[dependencies]
+tickdata.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+derive_more.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

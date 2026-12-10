@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+
+members = ["crates/*"]
+
+# The three bindings are not applications, but keeping them in the default
+# selection makes a bare `cargo test` cover the whole deliverable.
+default-members = [
+  "crates/tickdata",
+  "crates/tickdata-cli",
+  "crates/tickdata-py",
+  "crates/tickdata-module",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# `emacs` 0.23 and pyo3 0.30 both require 1.87; nixpkgs pins a newer compiler.
+rust-version = "1.87"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/nagy/libtickdata"
+
+# Internal workspace: a member must not reach crates.io half-configured.
+publish = false
+
+[workspace.dependencies]
+tickdata = { path = "crates/tickdata" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+jiff = { version = "1", features = ["serde"] }
+derive_more = { version = "2", features = ["display", "error", "from"] }
+tracing = "0.1"
+
+[workspace.lints.rust]
+missing_copy_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+missing_const_for_fn = "warn"
+wildcard_enum_match_arm = "warn"
