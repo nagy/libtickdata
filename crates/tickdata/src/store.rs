@@ -20,6 +20,9 @@
 //! system calls.  Writing does, because an input-addressed path is not something
 //! a client can hand the store by copying a file into it — see [`Store::write`].
 //!
+//! Unix only: an entry is published with `rename` and permission bits, and the
+//! daemon is reached over a Unix socket.
+//!
 //! `NIX_STORE_DIR` selects the store directory, for tests and for stores mounted
 //! elsewhere.  The daemon must agree with it: the socket lives under
 //! `NIX_STATE_DIR` and the daemon is what ultimately decides where a path goes.
@@ -174,6 +177,17 @@ impl Store {
         unsafe { Mmap::map(&file) }.ok()
     }
 
+    /// Remove the entry at `path` after a reader found it unusable.
+    ///
+    /// A store this process writes directly can repair itself this way: the next
+    /// miss writes a fresh entry.  A daemon store owns its paths, so a damaged
+    /// entry there stays until `nix store gc` collects it.
+    pub(crate) fn discard(&self, path: &Path) {
+        if self.mode == WriteMode::Direct {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     /// Put `bytes` at `path` in the store.
     ///
     /// The path must be one this store derived (or will derive) from the entry's
@@ -235,14 +249,6 @@ pub enum StoreError {
         #[error(source)]
         source: std::io::Error,
     },
-
-    /// The platform has no Unix file semantics to publish an entry with.
-    #[cfg(not(unix))]
-    #[display("the cache needs Unix file semantics, so {path} cannot be written here")]
-    NotUnix {
-        /// Path the write named.
-        path: String,
-    },
 }
 
 /// The store path for one key.
@@ -265,7 +271,6 @@ fn make_store_path(root: &Path, kind: &str, inner: &str, name: &str) -> PathBuf 
 /// would leave it looking at a shorter file — a SIGBUS.  So the bytes land in a
 /// sibling and one `rename` publishes them; a reader sees the old entry or the
 /// new one.
-#[cfg(unix)]
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -295,14 +300,6 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
             path: path.display().to_string(),
             source,
         }
-    })
-}
-
-/// The cache publishes with `rename`; no other platform has that.
-#[cfg(not(unix))]
-fn write_atomically(path: &Path, _bytes: &[u8]) -> Result<(), StoreError> {
-    Err(StoreError::NotUnix {
-        path: path.display().to_string(),
     })
 }
 

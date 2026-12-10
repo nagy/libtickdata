@@ -11,6 +11,13 @@
 //! source's content digest, and the timeframe in nanoseconds.  The source digest
 //! is a SHA-256 over the source's name, kind and option table, so any edit to a
 //! source definition names a different entry and the old one stops being read.
+//! It covers the option table and nothing else: a kind whose output depends on
+//! something outside it — a file it reads, a window it slices — must add that
+//! input to [`source_digest`], or the first series it writes is served forever.
+//!
+//! The name an entry is filed under renders its duration in the largest unit
+//! that divides it, so one duration has one entry whatever `Timeframe` it
+//! arrived as: `Hours(1)` and `Minutes(60)` both name `tickdata-ohlcv-1h`.
 //!
 //! ## Misses and failures
 //!
@@ -19,14 +26,17 @@
 //! because the usual cause is a configuration mistake (the client is not in
 //! `trusted-users`), not a transient failure.
 
-use std::sync::Once;
+use std::{path::PathBuf, sync::Once};
 
 use fin_primitives::ohlcv::{OhlcvBar, Timeframe};
 use sha2::{Digest, Sha256};
 use tracing::{error, warn};
 
 use crate::{
-    bar::timeframe_label, bar_archive, config::SourceConfig, program_id::program_id, store::Store,
+    bar_archive,
+    config::SourceConfig,
+    program_id::program_id,
+    store::{Store, StoreError},
 };
 
 /// The cache domain discriminator for bar-series keys.
@@ -80,20 +90,45 @@ pub fn source_digest(name: &str, config: &SourceConfig) -> [u8; 32] {
 }
 
 /// The cache key of one series.
-fn key(digest: &[u8; 32], timeframe: Timeframe) -> Option<String> {
-    let nanos = timeframe.to_nanos().ok()?;
+fn key(digest: &[u8; 32], nanos: i64) -> String {
     let mut hasher = Sha256::new();
     hasher.update(program_id().as_bytes());
     hasher.update(DOMAIN.as_bytes());
     hasher.update(digest);
     hasher.update(nanos.to_le_bytes());
-    Some(hex_digest(&hasher.finalize().into()))
+    hex_digest(&hasher.finalize().into())
 }
 
-/// The store name of a bar series: readable in `ls /nix/store`, and hashed into
-/// the path so two entries with one key and different names never collide.
-fn series_name(timeframe: Timeframe) -> String {
-    format!("tickdata-ohlcv-{}", timeframe_label(timeframe))
+/// The unit a series name is rendered in, largest first, with its length in
+/// nanoseconds.
+const NAME_UNITS: &[(i64, &str)] = &[
+    (7 * 86_400_000_000_000, "w"),
+    (86_400_000_000_000, "d"),
+    (3_600_000_000_000, "h"),
+    (60_000_000_000, "m"),
+    (1_000_000_000, "s"),
+];
+
+/// The store name of a bar series.
+///
+/// Readable in `ls /nix/store`, and hashed into the path so two entries with one
+/// key and different names never collide.  The largest unit that divides the
+/// duration names it, which is what keeps one duration on one path: the rungs
+/// `chain_sub_timeframe` hands back are `Minutes(n)`, while a caller asking for
+/// an hour names `Hours(1)`, and both spell `3600 s` the same way here.
+fn series_name(nanos: i64) -> String {
+    for &(unit, suffix) in NAME_UNITS {
+        if nanos >= unit && nanos % unit == 0 {
+            return format!("tickdata-ohlcv-{}{suffix}", nanos / unit);
+        }
+    }
+    format!("tickdata-ohlcv-{nanos}s")
+}
+
+/// The store path of one series, or `None` when the timeframe has no duration.
+fn series_path(store: &Store, digest: &[u8; 32], timeframe: Timeframe) -> Option<PathBuf> {
+    let nanos = timeframe.to_nanos().ok()?;
+    Some(store.path(&key(digest, nanos), &series_name(nanos)))
 }
 
 /// Load cached bars for `digest` at `timeframe`, if an entry exists.
@@ -102,11 +137,15 @@ fn series_name(timeframe: Timeframe) -> String {
 /// validate, or one whose columns disagree.
 pub fn try_load(digest: &[u8; 32], timeframe: Timeframe) -> Option<Vec<OhlcvBar>> {
     let store = cache_store()?;
-    let path = store.path(&key(digest, timeframe)?, &series_name(timeframe));
+    let path = series_path(&store, digest, timeframe)?;
     let blob = Store::map(&path)?;
     if let Some(bars) = bar_archive::decode(&blob) {
         return Some(bars);
     }
+    // A path the store already holds is never rewritten, so a damaged entry
+    // would be a miss on every later run; drop it where the store is ours to
+    // repair.
+    store.discard(&path);
     warn!("ignoring unusable bar cache {}", path.display());
     None
 }
@@ -120,7 +159,7 @@ pub fn try_load(digest: &[u8; 32], timeframe: Timeframe) -> Option<Vec<OhlcvBar>
 #[must_use]
 pub fn try_load_extent(digest: &[u8; 32], timeframe: Timeframe) -> Option<(i64, i64)> {
     let store = cache_store()?;
-    let path = store.path(&key(digest, timeframe)?, &series_name(timeframe));
+    let path = series_path(&store, digest, timeframe)?;
     let blob = Store::map(&path)?;
     bar_archive::extent(&blob)
 }
@@ -138,13 +177,13 @@ pub fn store_cached(digest: &[u8; 32], timeframe: Timeframe, bars: &[OhlcvBar]) 
     let Some(store) = cache_store() else {
         return;
     };
-    let Some(key) = key(digest, timeframe) else {
-        return;
-    };
     let Some(bytes) = bar_archive::encode(bars) else {
         return; // a mantissa wider than the column entry: not representable
     };
-    if let Err(error) = store.write(&store.path(&key, &series_name(timeframe)), &bytes) {
+    let Some(path) = series_path(&store, digest, timeframe) else {
+        return;
+    };
+    if let Err(error) = store.write(&path, &bytes) {
         warn_once(&error);
     }
 }
@@ -153,7 +192,7 @@ pub fn store_cached(digest: &[u8; 32], timeframe: Timeframe, bars: &[OhlcvBar]) 
 ///
 /// Repeating it per entry would bury whatever the command was actually doing, and
 /// the usual cause — a client missing from `trusted-users` — is one fix.
-fn warn_once(error: &crate::store::StoreError) {
+fn warn_once(error: &StoreError) {
     static WARNED: Once = Once::new();
     WARNED.call_once(|| {
         error!(
@@ -211,27 +250,47 @@ mod tests {
     }
 
     #[test]
-    fn a_key_names_the_timeframe_and_the_digest() {
+    fn a_key_names_the_duration_and_the_digest() {
+        const MINUTE: i64 = 60 * 1_000_000_000;
+
         let digest = [7_u8; 32];
-        assert_ne!(
-            key(&digest, Timeframe::Minutes(1)),
-            key(&digest, Timeframe::Minutes(5))
-        );
-        assert_ne!(
-            key(&digest, Timeframe::Minutes(1)),
-            key(&[8_u8; 32], Timeframe::Minutes(1))
-        );
-        assert_eq!(
-            key(&digest, Timeframe::Minutes(1)),
-            key(&digest, Timeframe::Minutes(1))
-        );
-        assert_eq!(key(&digest, Timeframe::Seconds(0)), None);
+        assert_ne!(key(&digest, MINUTE), key(&digest, 5 * MINUTE));
+        assert_ne!(key(&digest, MINUTE), key(&[8_u8; 32], MINUTE));
+        assert_eq!(key(&digest, MINUTE), key(&digest, MINUTE));
     }
 
     #[test]
     fn a_series_name_is_readable() {
-        assert_eq!(series_name(Timeframe::Minutes(15)), "tickdata-ohlcv-15m");
-        assert_eq!(series_name(Timeframe::Weeks(1)), "tickdata-ohlcv-1w");
+        const MINUTE: i64 = 60 * 1_000_000_000;
+
+        assert_eq!(series_name(15 * MINUTE), "tickdata-ohlcv-15m");
+        assert_eq!(series_name(60 * MINUTE), "tickdata-ohlcv-1h");
+        assert_eq!(series_name(720 * MINUTE), "tickdata-ohlcv-12h");
+        assert_eq!(series_name(90 * 1_000_000_000), "tickdata-ohlcv-90s");
+        assert_eq!(series_name(1440 * MINUTE), "tickdata-ohlcv-1d");
+        assert_eq!(series_name(10_080 * MINUTE), "tickdata-ohlcv-1w");
+    }
+
+    /// The entries a cold run writes and a later hit reads must be the same
+    /// path, whichever `Timeframe` the two callers spelled.
+    #[test]
+    fn one_duration_has_one_entry() {
+        let store = Store::at("/nix/store");
+        let digest = [1_u8; 32];
+
+        assert_eq!(
+            series_path(&store, &digest, Timeframe::Hours(1)),
+            series_path(&store, &digest, Timeframe::Minutes(60)),
+        );
+        assert_eq!(
+            series_path(&store, &digest, Timeframe::Days(1)),
+            series_path(&store, &digest, Timeframe::Minutes(1440)),
+        );
+        assert_eq!(
+            series_path(&store, &digest, Timeframe::Weeks(1)),
+            series_path(&store, &digest, Timeframe::Days(7)),
+        );
+        assert!(series_path(&store, &digest, Timeframe::Seconds(0)).is_none());
     }
 
     /// A round trip through a scratch store, so the test never touches the
@@ -242,7 +301,7 @@ mod tests {
         let store = Store::at(&dir);
         let digest = source_digest("demo", &source("demo", &[]));
         let timeframe = Timeframe::Minutes(1);
-        let path = store.path(&key(&digest, timeframe).unwrap(), &series_name(timeframe));
+        let path = series_path(&store, &digest, timeframe).expect("a duration");
         let ticks = [crate::Tick::new(
             crate::Symbol::new("TEST"),
             crate::Timestamp::from_second(0).unwrap(),

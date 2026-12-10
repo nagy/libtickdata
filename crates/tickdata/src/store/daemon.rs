@@ -71,6 +71,11 @@ const IO_TIMEOUT: Duration = Duration::from_secs(120);
 /// A path that already exists is not an error: two processes may miss on the
 /// same key, and the second write has nothing to do.
 pub(super) fn add_file(store_path: &Path, contents: &[u8]) -> Result<(), StoreError> {
+    add_file_at(&socket_path(), store_path, contents)
+}
+
+/// [`add_file`] against one socket, so a test can answer it without a daemon.
+fn add_file_at(socket: &Path, store_path: &Path, contents: &[u8]) -> Result<(), StoreError> {
     if store_path.is_file() {
         return Ok(());
     }
@@ -80,7 +85,7 @@ pub(super) fn add_file(store_path: &Path, contents: &[u8]) -> Result<(), StoreEr
     })?;
     let archive = Archive::of(contents);
 
-    let mut stream = connect()?;
+    let mut stream = connect(socket)?;
     let mut request = Vec::with_capacity(path.len() + 192);
     archive.write_request(&mut request, path, registration_time());
     stream
@@ -188,6 +193,7 @@ impl<'a> Archive<'a> {
 }
 
 /// Why a write did not happen.
+#[derive(Debug)]
 enum Failure {
     /// The connection or a message exchange failed.
     Io(io::Error),
@@ -224,10 +230,9 @@ fn socket_path() -> PathBuf {
     state_dir.join("daemon-socket").join("socket")
 }
 
-/// Open a connection and complete the handshake.
-fn connect() -> Result<UnixStream, StoreError> {
-    let socket = socket_path();
-    let mut stream = UnixStream::connect(&socket).map_err(|source| StoreError::Connect {
+/// Open a connection to `socket` and complete the handshake.
+fn connect(socket: &Path) -> Result<UnixStream, StoreError> {
+    let mut stream = UnixStream::connect(socket).map_err(|source| StoreError::Connect {
         socket: socket.display().to_string(),
         source,
     })?;
@@ -348,9 +353,22 @@ fn read_string(stream: &mut UnixStream) -> Result<Vec<u8>, Failure> {
 
 #[cfg(test)]
 mod tests {
-    use sha2::Digest as _;
+    use std::{
+        io::{Read as _, Write as _},
+        os::unix::net::{UnixListener, UnixStream},
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread::JoinHandle,
+    };
 
-    use super::{Archive, OP_ADD_TO_STORE_NAR, add_file, push_string};
+    use sha2::{Digest as _, Sha256};
+
+    use super::{
+        Archive, OP_ADD_TO_STORE_NAR, PROTOCOL_WIRE, STDERR_ERROR, STDERR_LAST, STDERR_NEXT,
+        WORKER_MAGIC_1, WORKER_MAGIC_2, add_file, add_file_at, push_string, push_u64, read_string,
+        read_u64,
+    };
+    use crate::store::StoreError;
 
     /// Lower-case hex of `bytes`; test-only convenience for contract values.
     fn hex(bytes: &[u8]) -> String {
@@ -359,6 +377,151 @@ mod tests {
             write!(out, "{byte:02x}").expect("writing to a String never fails");
             out
         })
+    }
+
+    /// A listener on a scratch socket, and the thread that serves one
+    /// connection and then removes the socket.
+    fn fake_daemon(
+        serve: impl FnOnce(&mut UnixStream) + Send + 'static,
+    ) -> (PathBuf, JoinHandle<()>) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tickdata-daemon-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let socket = dir.join("socket");
+        let listener = UnixListener::bind(&socket).expect("a listening socket");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("one connection");
+            serve(&mut stream);
+            std::fs::remove_dir_all(dir).ok();
+        });
+        (socket, handle)
+    }
+
+    /// Read the greeting and answer it with the version and the opening
+    /// `STDERR_LAST`.
+    fn greet(stream: &mut UnixStream) {
+        assert_eq!(read_u64(stream).unwrap(), WORKER_MAGIC_1);
+        assert_eq!(read_u64(stream).unwrap(), PROTOCOL_WIRE);
+        // CPU affinity and reserved space, both obsolete and still read.
+        assert_eq!(read_u64(stream).unwrap(), 0);
+        assert_eq!(read_u64(stream).unwrap(), 0);
+        let mut reply = Vec::new();
+        push_u64(&mut reply, WORKER_MAGIC_2);
+        push_u64(&mut reply, PROTOCOL_WIRE);
+        push_u64(&mut reply, STDERR_LAST);
+        stream.write_all(&reply).unwrap();
+    }
+
+    /// Read one `AddToStoreNar` request, and return the archive it carried.
+    fn read_request(stream: &mut UnixStream) -> Vec<u8> {
+        assert_eq!(read_u64(stream).unwrap(), OP_ADD_TO_STORE_NAR);
+        let _path = read_string(stream).unwrap();
+        assert!(read_string(stream).unwrap().is_empty(), "no deriver");
+        let hash = read_string(stream).unwrap();
+        assert_eq!(read_u64(stream).unwrap(), 0, "no references");
+        let _registered = read_u64(stream).unwrap();
+        let size = read_u64(stream).unwrap();
+        assert_eq!(read_u64(stream).unwrap(), 0, "not ultimate");
+        assert_eq!(read_u64(stream).unwrap(), 0, "no signatures");
+        assert!(
+            read_string(stream).unwrap().is_empty(),
+            "not content-addressed"
+        );
+        assert_eq!(read_u64(stream).unwrap(), 0, "no repair");
+        assert_eq!(read_u64(stream).unwrap(), 1, "skip the signature check");
+
+        let mut nar = vec![0_u8; usize::try_from(size).unwrap()];
+        stream.read_exact(&mut nar).unwrap();
+        // The hash the request announces is the archive it sends, which is what
+        // the daemon compares before it registers the path.
+        let digest: [u8; 32] = Sha256::digest(&nar).into();
+        assert_eq!(hash, crate::cache::hex_digest(&digest).into_bytes());
+        nar
+    }
+
+    #[test]
+    fn a_write_reaches_the_daemon_and_is_acknowledged() {
+        let contents = b"probe entry".to_vec();
+        let expected = contents.clone();
+        let (socket, daemon) = fake_daemon(move |stream| {
+            greet(stream);
+            let nar = read_request(stream);
+            let archive = Archive::of(&expected);
+            let mut assembled = archive.head.clone();
+            assembled.extend_from_slice(archive.contents);
+            assembled.extend_from_slice(&archive.tail);
+            assert_eq!(nar, assembled, "the archive of one file");
+
+            let mut reply = Vec::new();
+            push_u64(&mut reply, STDERR_NEXT);
+            push_string(&mut reply, b"copying path\n");
+            push_u64(&mut reply, STDERR_LAST);
+            stream.write_all(&reply).unwrap();
+        });
+        let path = socket.with_file_name("entry");
+        add_file_at(&socket, &path, &contents).expect("the daemon acknowledged the write");
+        daemon.join().expect("the stand-in daemon answered");
+    }
+
+    #[test]
+    fn a_rejection_arrives_as_the_daemons_message() {
+        let (socket, daemon) = fake_daemon(|stream| {
+            greet(stream);
+            read_request(stream);
+            let mut reply = Vec::new();
+            push_u64(&mut reply, STDERR_ERROR);
+            push_string(&mut reply, b"cannot add path: it lacks a signature");
+            push_u64(&mut reply, 1);
+            stream.write_all(&reply).unwrap();
+        });
+        let error = add_file_at(&socket, &socket.with_file_name("entry"), b"entry").unwrap_err();
+        let StoreError::Rejected { message, .. } = error else {
+            panic!("expected a rejection, got {error}");
+        };
+        assert!(message.contains("lacks a signature"), "{message}");
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn an_older_daemon_is_a_protocol_error() {
+        let (socket, daemon) = fake_daemon(|stream| {
+            assert_eq!(read_u64(stream).unwrap(), WORKER_MAGIC_1);
+            let mut reply = Vec::new();
+            push_u64(&mut reply, WORKER_MAGIC_2);
+            // One minor version below what this client speaks.
+            push_u64(&mut reply, PROTOCOL_WIRE - 1);
+            stream.write_all(&reply).unwrap();
+        });
+        let error = add_file_at(&socket, &socket.with_file_name("entry"), b"entry").unwrap_err();
+        assert!(matches!(error, StoreError::Protocol), "{error}");
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn a_stranger_on_the_socket_is_a_protocol_error() {
+        let (socket, daemon) = fake_daemon(|stream| {
+            assert_eq!(read_u64(stream).unwrap(), WORKER_MAGIC_1);
+            let mut reply = Vec::new();
+            push_u64(&mut reply, WORKER_MAGIC_1);
+            stream.write_all(&reply).unwrap();
+        });
+        let error = add_file_at(&socket, &socket.with_file_name("entry"), b"entry").unwrap_err();
+        assert!(matches!(error, StoreError::Protocol), "{error}");
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn a_missing_socket_is_a_connection_failure() {
+        let dir = std::env::temp_dir().join(format!("tickdata-daemon-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("socket");
+        let error = add_file_at(&socket, &dir.join("entry"), b"entry").unwrap_err();
+        assert!(matches!(error, StoreError::Connect { .. }), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

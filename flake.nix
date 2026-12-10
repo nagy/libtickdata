@@ -81,6 +81,11 @@
             ];
             buildAndTestSubdir = "crates/tickdata-py";
             PYO3_PYTHON = "${python}/bin/python3";
+            # The cache keys carry the source this wheel was built from. Without
+            # it build.rs finds no git metadata and every wheel of a version
+            # shares one cache key. The nar hash moves with the content, dirty
+            # or not.
+            TICKDATA_GIT_REV = self.narHash;
             # The Rust checks already run this crate's tests; this derivation
             # only has to produce the wheel.
             doCheck = false;
@@ -105,9 +110,11 @@
             nativeBuildInputs = [ python ];
             env = {
               PYO3_PYTHON = "${python}/bin/python3";
-              # The cache keys carry this revision. A crane build has no .git,
-              # so the flake supplies what build.rs would have read.
-              TICKDATA_GIT_REV = self.dirtyRev or self.rev or "unknown";
+              # The cache keys carry the source this build came from. A crane
+              # build has no .git, so the flake supplies what build.rs would
+              # have read; the nar hash also moves when the tree is dirty,
+              # which the revision alone does not.
+              TICKDATA_GIT_REV = self.narHash;
             };
           };
 
