@@ -38,8 +38,11 @@ pub mod demo;
 pub mod source;
 pub mod tick;
 
+#[doc(inline)]
 pub use config::{Config, ConfigError, SourceConfig};
+#[doc(inline)]
 pub use source::{SourceError, TickSource};
+#[doc(inline)]
 pub use tick::{Price, Size, Symbol, Tick, Timestamp};
 
 /// Source kinds this crate can build.
