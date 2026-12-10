@@ -9,7 +9,7 @@ The repository ships the same core through these paths:
 
 | Path | Deliverable |
 |---|---|
-| `crates/tickdata` | Rust library: `Tick`, `Config`, `TickSource` |
+| `crates/tickdata` | Rust library: `Tick`, `Config`, `TickSource`, OHLCV bars |
 | `crates/tickdata-cli` | `tickdata` command |
 | `crates/tickdata-py` | Python extension module, built as a wheel with maturin |
 | `crates/tickdata-module` | Emacs dynamic module, wrapped by `libtickdata.el` |
@@ -43,6 +43,7 @@ not mention:
 | `TICKDATA_DEFAULT_SOURCE` | source used when the caller names none |
 | `TICKDATA_SOURCE_<NAME>__KIND` | set or create a source kind |
 | `TICKDATA_SOURCE_<NAME>__<OPTION>` | set one option as a string |
+| `TICKDATA_DISABLE_CACHE` | any value turns the bar cache off |
 
 `<NAME>` is the configured source name upper-cased with non-alphanumeric
 characters replaced by `_`. A source created from the environment alone gets
@@ -59,8 +60,44 @@ $ tickdata ticks --source demo --limit 2
 $ tickdata config
 ```
 
-`--format table` renders tab-separated columns with a header. Diagnostics go to stderr and honour
+`--format table` renders tab-separated columns with a header; `--format csv`
+writes comma-separated rows with one. Diagnostics go to stderr and honour
 `RUST_LOG`; tick data goes to stdout.
+
+## Bars
+
+A source's ticks aggregate into OHLCV bars at any timeframe written as a count
+and a unit: `30s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`.
+
+```console
+$ tickdata bars --source demo --timeframe 5m
+{"source":"demo","symbol":"DEMO","open_time":"2024-01-01T00:00:00Z", ...}
+```
+
+Bars carry decimal prices, so a JSON or CSV row renders them as strings with
+trailing zeros trimmed, which keeps a value exact across a cold and a cached
+run. Ticks are `f64`; a tick value is rounded to eight decimal places on its way
+into a bar.
+
+Buckets follow the timeframe's own anchor: the Unix epoch for seconds through
+days, the Monday after it for weeks. Empty buckets are dropped, so a series has
+no placeholder for a period that printed nothing. Aggregation is associative
+over aligned buckets: a large timeframe built from smaller cached ones is
+identical to aggregating the ticks directly, which is what lets one load
+pre-warm `1m → 5m → 15m → 1h`.
+
+### Cache
+
+A bar series is cached in one Nix store path, addressed by the program id, the
+source definition (name, kind and options) and the timeframe. A hit maps one
+rkyv archive and validates it without decoding: the payload is columnar in
+32k-bar chunks, so a chunk decodes on its own thread and a price costs eight
+bytes on disk. A miss aggregates and writes the entry on the way past. Entries
+are unrooted, so `nix store gc` reclaims them.
+
+The store is written through the Nix daemon, so a client that is not in
+`trusted-users` sees one warning and runs uncached. `TICKDATA_DISABLE_CACHE=1`
+turns the cache off, and `--no-cache` aggregates from ticks for one command.
 
 ## Python
 
@@ -72,6 +109,9 @@ $ python -c 'import tickdata; print(tickdata.ticks("demo", 1))'
 `tickdata.ticks(source=None, limit=None, config=None)` returns
 `tickdata.Tick` objects with read-only `symbol`, `timestamp` (RFC 3339),
 `price` and `size` attributes. `tickdata.sources(config=None)` lists names.
+`tickdata.bars(source=None, timeframe="1m", config=None)` returns
+`tickdata.Bar` objects whose `open_time` and `close_time` are RFC 3339 strings
+and whose `open`, `high`, `low`, `close` and `volume` are decimal strings.
 The wheel is at `result/dist/*.whl`.
 
 ## Emacs
@@ -82,6 +122,7 @@ The Elisp library loads the compiled dynamic module on first use:
 (require 'libtickdata)
 (libtickdata-sources)                 ; ("demo")
 (libtickdata-ticks "demo" 2)          ; ((:source "demo" :symbol "DEMO" ...) ...)
+(libtickdata-bars "demo" "5m")        ; ((:source "demo" :open-time ...) ...)
 ```
 
 The installed package carries the module path from its flake build. While
@@ -91,6 +132,10 @@ hacking on the Rust side, build the module and point the loader at it:
 $ nix build .#tickdata-module
 $ TICKDATA_MODULE_FILE=$(readlink -f result)/lib/libtickdata_module.so emacs -Q -L . -l libtickdata
 ```
+
+Bars arrive as property lists with `:source`, `:symbol`, `:open-time`,
+`:close-time`, `:open`, `:high`, `:low`, `:close`, `:volume` and `:ticks`;
+times are RFC 3339 strings and decimals are strings.
 
 `libtickdata-config-file` and the `TICKDATA_*` variables select the configuration,
 exactly as for the CLI.

@@ -1,0 +1,48 @@
+//! Build-time program identity.
+//!
+//! The build bakes the program id into every cache key, so a program change
+//! invalidates cached bars. The id carries the git revision (from [`GIT_REV`],
+//! injected by `build.rs` or the flake), the build profile, the target
+//! architecture, and a manual epoch.
+
+use std::fmt::Write as _;
+
+/// The git revision baked in at build time.
+///
+/// Set by `build.rs` (git metadata, or `CARGO_PKG_VERSION` when the source is
+/// not in a git repository) or overridden by the flake via
+/// `TICKDATA_GIT_REV`.
+pub const GIT_REV: &str = env!("TICKDATA_GIT_REV");
+
+/// Manual cache epoch.
+///
+/// Bump to invalidate every cached bar series without a new commit.
+/// Epoch 1: the first bar archive layout.
+pub const CACHE_EPOCH: u32 = 1;
+
+/// The identity every cache key starts with.
+///
+/// Any change to the program source, build configuration, or target changes
+/// this string and therefore every derived cache key.
+#[must_use]
+pub fn program_id() -> String {
+    let profile = env!("TICKDATA_PROFILE");
+    let mut id = String::with_capacity(GIT_REV.len() + 32);
+    write!(
+        &mut id,
+        "{GIT_REV}|{profile}|{}|{CACHE_EPOCH}",
+        std::env::consts::ARCH
+    )
+    .expect("writing to a String never fails");
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_id_names_the_revision_and_the_epoch() {
+        let id = super::program_id();
+        assert!(id.starts_with(super::GIT_REV), "{id}");
+        assert!(id.ends_with(&format!("|{}", super::CACHE_EPOCH)), "{id}");
+    }
+}

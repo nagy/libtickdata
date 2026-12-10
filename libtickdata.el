@@ -26,7 +26,8 @@
 ;;; Commentary:
 
 ;; Library, not a mode.  The package loads a compiled Rust dynamic module and
-;; returns the configured tick sources as Lisp data.  Configuration is shared
+;; returns the configured tick sources, and the OHLCV bars they aggregate into,
+;; as Lisp data.  Configuration is shared
 ;; with the `tickdata' command and the Python bindings: a TOML file plus
 ;; TICKDATA_* environment variables.
 ;;
@@ -41,6 +42,7 @@
 
 (declare-function tickdata-module-sources "ext:tickdata-module" (&optional config))
 (declare-function tickdata-module-ticks "ext:tickdata-module" (source &optional limit config))
+(declare-function tickdata-module-bars "ext:tickdata-module" (source &optional timeframe config))
 (declare-function tickdata-module-version "ext:tickdata-module" ())
 
 (defgroup libtickdata nil
@@ -114,6 +116,21 @@ LIMIT stops after that many ticks, or returns every remaining tick when nil.
 CONFIG names a TOML file; when nil, `libtickdata-config-file' and the automatic
 lookup apply.  Signals `libtickdata-error' on a configuration or source failure."
   (libtickdata--call #'tickdata-module-ticks source limit (libtickdata--config config)))
+
+(defun libtickdata-bars (source timeframe &optional config)
+  "Return bars from SOURCE at TIMEFRAME as a list of property lists.
+TIMEFRAME is a count and a unit: \"30s\", \"1m\", \"5m\", \"1h\", \"4h\",
+\"1d\" or \"1w\".
+
+Each property list has the keys `:source', `:symbol', `:open-time',
+`:close-time', `:open', `:high', `:low', `:close', `:volume' and `:ticks'.
+The times are RFC 3339 strings and the decimal fields are strings, so a price
+stays exact; trailing zeros are trimmed.
+
+CONFIG names a TOML file; when nil, `libtickdata-config-file' and the automatic
+lookup apply.  Signals `libtickdata-error' on a configuration, timeframe, or
+source failure."
+  (libtickdata--call #'tickdata-module-bars source timeframe (libtickdata--config config)))
 
 (defun libtickdata-version ()
   "Return the version of the loaded Rust module."

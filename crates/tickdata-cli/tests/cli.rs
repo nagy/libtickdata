@@ -197,3 +197,158 @@ fn table_has_a_header_and_one_row_per_tick() {
     assert!(lines[0].starts_with("SOURCE\tSYMBOL\tTIMESTAMP"));
     assert!(lines[1].starts_with("demo\tT\t"));
 }
+
+/// Run `tickdata` with `arguments` and the given config file.
+fn run(config: &std::path::Path, arguments: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_tickdata"))
+        .arg("--config")
+        .arg(config)
+        .args(arguments)
+        .env_remove("TICKDATA_DISABLE_CACHE")
+        .output()
+        .expect("run tickdata")
+}
+
+#[test]
+fn bars_prints_one_json_object_per_bar() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let config = directory.path().join("config.toml");
+    fs::write(
+        &config,
+        r#"
+[sources.demo]
+kind = "demo"
+symbol = "CLI"
+count = 200
+interval_ms = 1000
+"#,
+    )
+    .expect("write config");
+
+    let output = run(&config, &["bars", "--timeframe", "1m", "--no-cache"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf-8 output");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "stdout: {stdout}");
+
+    let bar: serde_json::Value = serde_json::from_str(lines[0]).expect("json line");
+    assert_eq!(bar["source"], "demo");
+    assert_eq!(bar["symbol"], "CLI");
+    assert_eq!(bar["open_time"], "2024-01-01T00:00:00Z");
+    assert_eq!(bar["close_time"], "2024-01-01T00:01:00Z");
+    assert!(bar["open"].is_string(), "a decimal keeps its scale");
+    assert_eq!(bar["ticks"], 60);
+}
+
+#[test]
+fn bars_reads_back_what_the_scratch_store_wrote() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = directory.path().join("store");
+    let config = directory.path().join("config.toml");
+    fs::write(
+        &config,
+        r#"
+[sources.demo]
+kind = "demo"
+symbol = "CLI"
+count = 120
+"#,
+    )
+    .expect("write config");
+
+    let first = Command::new(env!("CARGO_BIN_EXE_tickdata"))
+        .arg("--config")
+        .arg(&config)
+        .args(["bars", "--timeframe", "5m"])
+        .env("NIX_STORE_DIR", &store)
+        .env_remove("TICKDATA_DISABLE_CACHE")
+        .output()
+        .expect("run tickdata");
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let entries = fs::read_dir(&store)
+        .expect("the scratch store exists")
+        .count();
+    assert!(entries > 0, "a cold run writes its entry");
+
+    let second = Command::new(env!("CARGO_BIN_EXE_tickdata"))
+        .arg("--config")
+        .arg(&config)
+        .args(["bars", "--timeframe", "5m"])
+        .env("NIX_STORE_DIR", &store)
+        .env_remove("TICKDATA_DISABLE_CACHE")
+        .output()
+        .expect("run tickdata");
+    assert!(second.status.success());
+    assert_eq!(first.stdout, second.stdout, "a hit returns the same bars");
+}
+
+#[test]
+fn a_bad_timeframe_is_named() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let config = directory.path().join("config.toml");
+    fs::write(&config, "[sources.demo]\nkind = \"demo\"\n").expect("write config");
+
+    let output = run(&config, &["bars", "--timeframe", "1y"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid timeframe"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_cache_hit_renders_the_same_decimals() {
+    // Ticks quoted at eight decimals next to whole ones make each price column
+    // mix scales; the archive stores the widest, so a hit pads the narrower
+    // values. Rendering trims trailing zeros, which keeps both runs identical.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = directory.path().join("store");
+    let config = directory.path().join("config.toml");
+    fs::write(
+        &config,
+        r#"
+[sources.demo]
+kind = "demo"
+symbol = "BTCUSD"
+count = 20
+start_price = 98000.5
+step = 0.00000001
+"#,
+    )
+    .expect("write config");
+
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_tickdata"))
+            .arg("--config")
+            .arg(&config)
+            .args(["bars", "--timeframe", "1m", "--format", "csv"])
+            .env("NIX_STORE_DIR", &store)
+            .env_remove("TICKDATA_DISABLE_CACHE")
+            .output()
+            .expect("run tickdata")
+    };
+
+    let cold = run();
+    assert!(
+        cold.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    assert_eq!(fs::read_dir(&store).expect("store").count(), 1);
+    let warm = run();
+    assert!(warm.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cold.stdout),
+        String::from_utf8_lossy(&warm.stdout)
+    );
+}

@@ -2,13 +2,15 @@
 //!
 //! The extension module is named `tickdata`; `maturin` builds it from this
 //! crate. Ticks arrive as `tickdata.Tick` objects with read-only attributes,
-//! and the timestamp is an RFC 3339 string.
+//! bars as `tickdata.Bar` objects. Timestamps are RFC 3339 strings and bar
+//! values are decimal strings, so a price stays exact; trailing zeros are
+//! trimmed.
 
 #![deny(unsafe_code)]
 
 use std::path::Path;
 
-use ::tickdata::{Config, ConfigError, Tick};
+use ::tickdata::{Config, ConfigError, OhlcvBar, Tick, load_bars, parse_timeframe};
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
 
 /// One market tick.
@@ -48,6 +50,107 @@ impl PyTick {
             self.symbol, self.timestamp, self.price, self.size
         )
     }
+}
+
+/// One OHLCV bar.
+#[pyclass(module = "tickdata", name = "Bar", frozen)]
+#[derive(Debug, Clone)]
+pub struct PyBar {
+    /// Instrument identifier.
+    #[pyo3(get)]
+    symbol: String,
+    /// Bucket start as an RFC 3339 string.
+    #[pyo3(get)]
+    open_time: String,
+    /// Bucket end as an RFC 3339 string.
+    #[pyo3(get)]
+    close_time: String,
+    /// Opening price.
+    #[pyo3(get)]
+    open: String,
+    /// Highest price.
+    #[pyo3(get)]
+    high: String,
+    /// Lowest price.
+    #[pyo3(get)]
+    low: String,
+    /// Closing price.
+    #[pyo3(get)]
+    close: String,
+    /// Traded quantity.
+    #[pyo3(get)]
+    volume: String,
+    /// Number of ticks in the bar.
+    #[pyo3(get)]
+    ticks: u64,
+}
+
+impl From<&OhlcvBar> for PyBar {
+    fn from(bar: &OhlcvBar) -> Self {
+        Self {
+            symbol: bar.symbol.as_str().to_owned(),
+            open_time: rfc3339(bar.ts_open.nanos()),
+            close_time: rfc3339(bar.ts_close.nanos()),
+            open: bar.open.value().normalize().to_string(),
+            high: bar.high.value().normalize().to_string(),
+            low: bar.low.value().normalize().to_string(),
+            close: bar.close.value().normalize().to_string(),
+            volume: bar.volume.value().normalize().to_string(),
+            ticks: bar.tick_count,
+        }
+    }
+}
+
+#[pymethods]
+impl PyBar {
+    fn __repr__(&self) -> String {
+        format!(
+            "Bar(symbol={:?}, open_time={:?}, close_time={:?}, open={:?}, high={:?}, low={:?}, \
+             close={:?}, volume={:?}, ticks={})",
+            self.symbol,
+            self.open_time,
+            self.close_time,
+            self.open,
+            self.high,
+            self.low,
+            self.close,
+            self.volume,
+            self.ticks
+        )
+    }
+}
+
+/// Read the bars of one source.
+///
+/// `source` defaults to `TICKDATA_DEFAULT_SOURCE`, then to the first configured
+/// source. `timeframe` is a count and a unit (`30s`, `1m`, `4h`, `1d`, `1w`);
+/// `config` names a TOML file. The bar series is served from the cache when one
+/// exists.
+#[pyfunction]
+#[pyo3(signature = (source = None, timeframe = "1m", config = None))]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "pyo3 converts arguments into the owned types its generated wrapper expects"
+)]
+fn bars(source: Option<String>, timeframe: &str, config: Option<String>) -> PyResult<Vec<PyBar>> {
+    let config = load(config.as_deref())?;
+    let name = config
+        .select_source(source.as_deref())
+        .map(str::to_owned)
+        .ok_or_else(|| PyRuntimeError::new_err(ConfigError::NoSources.to_string()))?;
+    let timeframe = parse_timeframe(timeframe).ok_or_else(|| {
+        PyRuntimeError::new_err(format!(
+            "invalid timeframe {timeframe:?} (expected e.g. `1m`, `4h`, `1d`)"
+        ))
+    })?;
+    let bars = load_bars(&config, &name, timeframe).map_err(runtime)?;
+    Ok(bars.iter().map(PyBar::from).collect())
+}
+
+/// An instant in nanoseconds as an RFC 3339 string.
+fn rfc3339(nanos: i64) -> String {
+    ::tickdata::Timestamp::from_nanosecond(i128::from(nanos))
+        .map_or_else(|_| nanos.to_string(), |instant| instant.to_string())
 }
 
 /// List the configured tick source names.
@@ -109,8 +212,10 @@ fn runtime(error: impl std::fmt::Display) -> PyErr {
 fn tickdata(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add_class::<PyTick>()?;
+    module.add_class::<PyBar>()?;
     module.add_function(wrap_pyfunction!(sources, module)?)?;
     module.add_function(wrap_pyfunction!(ticks, module)?)?;
+    module.add_function(wrap_pyfunction!(bars, module)?)?;
     module.add_function(wrap_pyfunction!(version, module)?)?;
     Ok(())
 }

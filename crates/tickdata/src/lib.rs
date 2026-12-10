@@ -1,10 +1,11 @@
-//! One tick interface over configurable tick data sources.
+//! One tick interface over configurable tick data sources, plus the OHLCV bars
+//! they aggregate into.
 //!
 //! A source definition names a *kind* and carries the rest of its table as
-//! untyped options. This crate owns the config file and environment lookup and
-//! the stable [`Tick`] shape; a kind owns how its ticks are produced and, later,
-//! how its input is parsed. Adding parser settings therefore does not change
-//! the interface every consumer uses.
+//! untyped options. This crate owns the config file and environment lookup, the
+//! stable [`Tick`] shape, and the bar series a source produces. A kind owns how
+//! its ticks are produced and, later, how its input is parsed. Adding parser
+//! settings therefore does not change the interface every consumer uses.
 //!
 //! # Examples
 //!
@@ -33,13 +34,31 @@
 
 #![deny(unsafe_code)]
 
+pub mod bar;
+pub mod bars;
 pub mod config;
 pub mod demo;
+pub mod program_id;
 pub mod source;
 pub mod tick;
 
+mod bar_archive;
+mod cache;
+mod store;
+
+#[doc(inline)]
+pub use bar::{
+    BAR_SCALE_DP, BarError, TICK_SCALE_DP, aggregate, aggregate_bars, aggregate_slice,
+    chain_sub_timeframe, parse_timeframe, timeframe_label,
+};
+#[doc(inline)]
+pub use bars::{LoadError, bars_extent, load_bars, load_bars_uncached};
+#[doc(inline)]
+pub use cache::cache_enabled;
 #[doc(inline)]
 pub use config::{Config, ConfigError, SourceConfig};
+#[doc(inline)]
+pub use fin_primitives::ohlcv::{OhlcvBar, Timeframe};
 #[doc(inline)]
 pub use source::{SourceError, TickSource};
 #[doc(inline)]

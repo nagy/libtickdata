@@ -33,6 +33,17 @@ jiff = { version = "1", features = ["serde"] }
 derive_more = { version = "2", features = ["display", "error", "from"] }
 tracing = "0.1"
 
+# Bars: the OHLCV types and the tick->bar aggregator live here, behind no
+# domain feature; the crate's own indicators are not needed.
+fin-primitives = { version = "4.0.1", default-features = false }
+rust_decimal = "1"
+# The cache payload: a validated archive mapped rather than decoded, so a
+# windowed read touches pages instead of allocating bars.
+rkyv = { version = "0.8", features = ["std", "bytecheck"] }
+memmap2 = "0.9"
+sha2 = "0.10"
+rayon = "1"
+
 [workspace.lints.rust]
 missing_copy_implementations = "warn"
 

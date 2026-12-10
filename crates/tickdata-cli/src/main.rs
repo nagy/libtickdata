@@ -12,7 +12,10 @@ use std::{
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
-use tickdata::{Config, ConfigError, SourceConfig, SourceError, Tick, TickSource};
+use tickdata::{
+    Config, ConfigError, LoadError, OhlcvBar, SourceConfig, SourceError, Tick, TickSource,
+    load_bars, load_bars_uncached, parse_timeframe,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -52,6 +55,25 @@ enum Command {
         format: Format,
     },
 
+    /// Read one bar series from a source and print it.
+    Bars {
+        /// Source to read; defaults to `TICKDATA_DEFAULT_SOURCE` or the first source.
+        #[arg(long, value_name = "NAME")]
+        source: Option<String>,
+
+        /// Bar timeframe: `30s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`.
+        #[arg(long, default_value = "1m", value_name = "TIMEFRAME")]
+        timeframe: String,
+
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Json)]
+        format: Format,
+
+        /// Aggregate from ticks and read and write no cache.
+        #[arg(long)]
+        no_cache: bool,
+    },
+
     /// Print the effective configuration.
     Config {
         /// Emit JSON instead of TOML.
@@ -66,6 +88,8 @@ enum Format {
     Json,
     /// Aligned columns for a terminal.
     Table,
+    /// Comma-separated rows with a header.
+    Csv,
 }
 
 /// Everything the command line can fail with.
@@ -78,6 +102,17 @@ enum CliError {
     /// The source failed while producing ticks.
     #[display("tick source failed")]
     Source(#[from] SourceError),
+
+    /// A bar series could not be loaded.
+    #[display("{_0}")]
+    Bars(#[from] LoadError),
+
+    /// The timeframe is not a count and a unit.
+    #[display("invalid timeframe `{text}` (expected e.g. `1m`, `4h`, `1d`)")]
+    Timeframe {
+        /// What the caller wrote.
+        text: String,
+    },
 
     /// Writing to stdout failed.
     #[display("cannot write output")]
@@ -131,6 +166,12 @@ fn run() -> Result<(), CliError> {
             limit,
             format,
         } => read_ticks(&config, source.as_deref(), limit, format),
+        Command::Bars {
+            source,
+            timeframe,
+            format,
+            no_cache,
+        } => read_bars(&config, source.as_deref(), &timeframe, format, no_cache),
         Command::Config { json } => print_config(&config, json),
     }
 }
@@ -184,9 +225,106 @@ fn read_ticks(
                 write_table_row(&mut out, &name, tick)
             })?;
         }
+        Format::Csv => {
+            writeln!(out, "source,symbol,timestamp,price,size")?;
+            for_each_tick(source.as_mut(), limit, |tick| {
+                writeln!(
+                    out,
+                    "{name},{},{},{},{}",
+                    tick.symbol.as_str(),
+                    tick.timestamp,
+                    tick.price.as_f64(),
+                    tick.size.as_f64(),
+                )?;
+                Ok(())
+            })?;
+        }
     }
     out.flush()?;
     Ok(())
+}
+
+/// Read one bar series and print it, one row per bar.
+fn read_bars(
+    config: &Config,
+    source: Option<&str>,
+    timeframe: &str,
+    format: Format,
+    no_cache: bool,
+) -> Result<(), CliError> {
+    let Some(name) = config.select_source(source).map(str::to_owned) else {
+        return Err(ConfigError::NoSources.into());
+    };
+    let timeframe = parse_timeframe(timeframe).ok_or_else(|| CliError::Timeframe {
+        text: timeframe.to_owned(),
+    })?;
+    let bars = if no_cache {
+        load_bars_uncached(config, &name, timeframe)?
+    } else {
+        load_bars(config, &name, timeframe)?
+    };
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    match format {
+        Format::Json => {
+            for bar in &bars {
+                serde_json::to_writer(&mut out, &BarOutput::new(&name, bar))?;
+                writeln!(out)?;
+            }
+        }
+        Format::Table => {
+            writeln!(
+                out,
+                "SOURCE\tSYMBOL\tOPEN_TIME\tCLOSE_TIME\tOPEN\tHIGH\tLOW\tCLOSE\tVOLUME\tTICKS"
+            )?;
+            for bar in &bars {
+                writeln!(
+                    out,
+                    "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    bar.symbol.as_str(),
+                    rfc3339(bar.ts_open.nanos()),
+                    rfc3339(bar.ts_close.nanos()),
+                    bar.open.value().normalize(),
+                    bar.high.value().normalize(),
+                    bar.low.value().normalize(),
+                    bar.close.value().normalize(),
+                    bar.volume.value().normalize(),
+                    bar.tick_count,
+                )?;
+            }
+        }
+        Format::Csv => {
+            writeln!(
+                out,
+                "source,symbol,open_time,close_time,open,high,low,close,volume,ticks"
+            )?;
+            for bar in &bars {
+                writeln!(
+                    out,
+                    "{name},{},{},{},{},{},{},{},{},{}",
+                    bar.symbol.as_str(),
+                    rfc3339(bar.ts_open.nanos()),
+                    rfc3339(bar.ts_close.nanos()),
+                    bar.open.value().normalize(),
+                    bar.high.value().normalize(),
+                    bar.low.value().normalize(),
+                    bar.close.value().normalize(),
+                    bar.volume.value().normalize(),
+                    bar.tick_count,
+                )?;
+            }
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// An instant in nanoseconds as an RFC 3339 string, or the raw number when the
+/// instant is outside the calendar's range.
+fn rfc3339(nanos: i64) -> String {
+    tickdata::Timestamp::from_nanosecond(i128::from(nanos))
+        .map_or_else(|_| nanos.to_string(), |instant| instant.to_string())
 }
 
 fn print_config(config: &Config, json: bool) -> Result<(), CliError> {
@@ -242,6 +380,37 @@ fn write_table_row(out: &mut impl Write, source: &str, tick: &Tick) -> Result<()
         tick.size.as_f64(),
     )?;
     Ok(())
+}
+
+#[derive(Debug, serde::Serialize)]
+struct BarOutput<'a> {
+    source: &'a str,
+    symbol: &'a str,
+    open_time: String,
+    close_time: String,
+    open: String,
+    high: String,
+    low: String,
+    close: String,
+    volume: String,
+    ticks: u64,
+}
+
+impl<'a> BarOutput<'a> {
+    fn new(source: &'a str, bar: &'a OhlcvBar) -> Self {
+        Self {
+            source,
+            symbol: bar.symbol.as_str(),
+            open_time: rfc3339(bar.ts_open.nanos()),
+            close_time: rfc3339(bar.ts_close.nanos()),
+            open: bar.open.value().normalize().to_string(),
+            high: bar.high.value().normalize().to_string(),
+            low: bar.low.value().normalize().to_string(),
+            close: bar.close.value().normalize().to_string(),
+            volume: bar.volume.value().normalize().to_string(),
+            ticks: bar.tick_count,
+        }
+    }
 }
 
 #[derive(Debug, serde::Serialize)]

@@ -39,6 +39,23 @@
 (ert-deftest libtickdata-test-limit-stops-early ()
   (should (= (length (libtickdata-ticks "demo" 1 libtickdata-test-config)) 1)))
 
+(ert-deftest libtickdata-test-bars-returns-plists ()
+  (let ((bars (libtickdata-bars "demo" "1m" libtickdata-test-config)))
+    (should (= (length bars) 1))
+    (should (equal (plist-get (car bars) :source) "demo"))
+    (should (equal (plist-get (car bars) :symbol) "TEST"))
+    (should (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}T"
+                            (plist-get (car bars) :open-time)))
+    (should (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}T"
+                            (plist-get (car bars) :close-time)))
+    (should (stringp (plist-get (car bars) :open)))
+    (should (= (plist-get (car bars) :ticks) 3))))
+
+(ert-deftest libtickdata-test-bars-reject-a-bad-timeframe ()
+  (let ((error (should-error (libtickdata-bars "demo" "1y" libtickdata-test-config)
+                             :type 'libtickdata-error)))
+    (should (string-match-p "invalid timeframe" (error-message-string error)))))
+
 (ert-deftest libtickdata-test-unknown-source-signals ()
   (should-error (libtickdata-ticks "missing" nil libtickdata-test-config)
                 :type 'libtickdata-error))

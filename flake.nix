@@ -16,6 +16,7 @@
 
   outputs =
     inputs@{
+      self,
       flake-parts,
       crane,
       common,
@@ -102,7 +103,12 @@
             # pyo3's build script needs an interpreter to determine the ABI;
             # the env hook makes the choice explicit for every member.
             nativeBuildInputs = [ python ];
-            env.PYO3_PYTHON = "${python}/bin/python3";
+            env = {
+              PYO3_PYTHON = "${python}/bin/python3";
+              # The cache keys carry this revision. A crane build has no .git,
+              # so the flake supplies what build.rs would have read.
+              TICKDATA_GIT_REV = self.dirtyRev or self.rev or "unknown";
+            };
           };
 
           # The default crane output for a cdylib member is the bare shared
@@ -142,9 +148,16 @@
                 tick = tickdata.ticks("demo", 1, config)[0]
                 assert tick.symbol == "PY", tick.symbol
                 assert tick.timestamp.endswith("Z"), tick.timestamp
+                bar = tickdata.bars("demo", "1m", config)[0]
+                assert bar.symbol == "PY", bar.symbol
+                assert bar.open_time.endswith("Z"), bar.open_time
+                assert isinstance(bar.open, str), bar.open
+                assert bar.ticks == 1, bar.ticks
                 PY
 
-                PYTHONPATH=$TMPDIR/site ${python}/bin/python3 $TMPDIR/check.py $TMPDIR/config.toml
+                # The check owns no store: aggregate instead of warning about one.
+                TICKDATA_DISABLE_CACHE=1 PYTHONPATH=$TMPDIR/site \
+                  ${python}/bin/python3 $TMPDIR/check.py $TMPDIR/config.toml
                 touch $out
               '';
 
