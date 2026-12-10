@@ -82,11 +82,14 @@ fn ticks(
         },
     };
 
-    let mut tick_source = match config.build_source(&name) {
+    let tick_source = match config.build_source(&name) {
         Ok(source) => source,
         Err(error) => return signal(env, error),
     };
-    let ticks = match tick_source.collect(limit) {
+    let ticks = match tick_source
+        .take(limit.unwrap_or(usize::MAX))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
         Ok(ticks) => ticks,
         Err(error) => return signal(env, error),
     };

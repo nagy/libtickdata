@@ -83,8 +83,11 @@ fn ticks(
         .map(str::to_owned)
         .ok_or_else(|| PyRuntimeError::new_err(ConfigError::NoSources.to_string()))?;
 
-    let mut source = config.build_source(&name).map_err(runtime)?;
-    let ticks = source.collect(limit).map_err(runtime)?;
+    let source = config.build_source(&name).map_err(runtime)?;
+    let ticks = source
+        .take(limit.unwrap_or(usize::MAX))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(runtime)?;
     Ok(ticks.iter().map(PyTick::from).collect())
 }
 

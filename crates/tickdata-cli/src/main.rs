@@ -221,13 +221,8 @@ fn for_each_tick(
     limit: Option<usize>,
     mut emit: impl FnMut(&Tick) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
-    let mut emitted = 0;
-    while limit.is_none_or(|limit| emitted < limit) {
-        let Some(tick) = source.next_tick()? else {
-            break;
-        };
-        emit(&tick)?;
-        emitted += 1;
+    for tick in source.take(limit.unwrap_or(usize::MAX)) {
+        emit(&tick?)?;
     }
     Ok(())
 }

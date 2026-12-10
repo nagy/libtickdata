@@ -99,8 +99,22 @@ impl TickSource for DemoSource {
     fn name(&self) -> &str {
         &self.name
     }
+}
 
-    fn next_tick(&mut self) -> Result<Option<Tick>, SourceError> {
+impl Iterator for DemoSource {
+    type Item = Result<Tick, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.advance().transpose()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl DemoSource {
+    fn advance(&mut self) -> Result<Option<Tick>, SourceError> {
         if self.remaining == 0 {
             return Ok(None);
         }

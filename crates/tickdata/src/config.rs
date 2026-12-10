@@ -503,7 +503,7 @@ mod tests {
         let ticks = config
             .build_source("my_feed")
             .expect("build")
-            .collect(None)
+            .collect::<Result<Vec<_>, _>>()
             .expect("ticks");
         assert_eq!(ticks.len(), 2);
     }

@@ -23,7 +23,8 @@
 //!
 //! let mut source = config.build_source("demo")?;
 //! let tick = source
-//!     .next_tick()?
+//!     .next()
+//!     .transpose()?
 //!     .expect("the demo source emits two ticks");
 //! assert_eq!(tick.symbol.as_str(), "ES");
 //! # Ok(())

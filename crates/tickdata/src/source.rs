@@ -2,38 +2,15 @@
 
 use crate::tick::Tick;
 
-/// A stream of ticks with a stable name.
+/// A named stream of ticks.
 ///
 /// Implementations are constructed from a [`SourceConfig`](crate::SourceConfig)
-/// by [`Config::build_source`](crate::Config::build_source). `next_tick`
-/// returns `Ok(None)` at end of stream, which is a normal end, not a failure.
-pub trait TickSource {
+/// by [`Config::build_source`](crate::Config::build_source). The stream ends by
+/// returning `None`, which is a normal end, not a failure. A failure is
+/// reported once as `Some(Err(_))`, usually followed by `None`.
+pub trait TickSource: Iterator<Item = Result<Tick, SourceError>> {
     /// Name this source was configured under.
     fn name(&self) -> &str;
-
-    /// Produce the next tick, or `Ok(None)` when the stream is exhausted.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SourceError`] when the underlying feed fails while producing
-    /// the next tick.
-    fn next_tick(&mut self) -> Result<Option<Tick>, SourceError>;
-
-    /// Collect at most `limit` ticks, or all remaining ticks when it is `None`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first [`SourceError`] from [`TickSource::next_tick`].
-    fn collect(&mut self, limit: Option<usize>) -> Result<Vec<Tick>, SourceError> {
-        let mut ticks = Vec::new();
-        while limit.is_none_or(|limit| ticks.len() < limit) {
-            let Some(tick) = self.next_tick()? else {
-                break;
-            };
-            ticks.push(tick);
-        }
-        Ok(ticks)
-    }
 }
 
 /// A source could not be built or could not produce a tick.
