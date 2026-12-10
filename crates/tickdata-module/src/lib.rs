@@ -1,6 +1,6 @@
 //! Emacs dynamic module exposing the configured tickdata sources.
 //!
-//! The Lisp package `libtickdata.el` loads the compiled shared object and wraps
+//! The Lisp package `tickdata.el` loads the compiled shared object and wraps
 //! these functions. The module provides the feature `tickdata-module`.
 //!
 //! Returned ticks and bars are property lists:
@@ -14,8 +14,8 @@
 //!  :low "100.00000" :close "114.75000" :volume "60.00000" :ticks 60)
 //! ```
 //!
-//! Failures signal the built-in `error` condition; `libtickdata.el` catches it
-//! and re-signals its own `libtickdata-error` with the same message.
+//! Failures signal the built-in `error` condition; `tickdata.el` catches it
+//! and re-signals its own `tickdata-error` with the same message.
 
 #![deny(unsafe_code)]
 

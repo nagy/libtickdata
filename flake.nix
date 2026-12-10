@@ -181,13 +181,17 @@
           nagy.emacs = {
             enable = true;
             src = ./.;
-            name = "libtickdata";
+            name = "tickdata";
+            # The crane member of that name already publishes
+            # `packages.tickdata', so the Elisp package takes the attribute
+            # beside it and keeps its own name.
+            attributeName = "tickdata-emacs";
 
             # The Elisp defaults to a placeholder so an uninstalled checkout
             # cannot silently load a stale module; bake the built store path
             # into the installed package.
             postPatch = ''
-              substituteInPlace libtickdata.el \
+              substituteInPlace tickdata.el \
                 --replace-fail "@TICKDATA_MODULE@" \
                   "${config.packages.tickdata-module}/lib/libtickdata_module.so"
             '';

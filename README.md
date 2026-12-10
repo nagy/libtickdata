@@ -12,8 +12,8 @@ The repository ships the same core through these paths:
 | `crates/tickdata` | Rust library: `Tick`, `Config`, `TickSource`, OHLCV bars |
 | `crates/tickdata-cli` | `tickdata` command |
 | `crates/tickdata-py` | Python extension module, built as a wheel with maturin |
-| `crates/tickdata-module` | Emacs dynamic module, wrapped by `libtickdata.el` |
-| `libtickdata.el` | Emacs library, package `libtickdata` (no modes, no keybindings) |
+| `crates/tickdata-module` | Emacs dynamic module, wrapped by `tickdata.el` |
+| `tickdata.el` | Emacs library, package `tickdata` (no modes, no keybindings) |
 
 ## Configuration
 
@@ -119,10 +119,10 @@ The wheel is at `result/dist/*.whl`.
 The Elisp library loads the compiled dynamic module on first use:
 
 ```elisp
-(require 'libtickdata)
-(libtickdata-sources)                 ; ("demo")
-(libtickdata-ticks "demo" 2)          ; ((:source "demo" :symbol "DEMO" ...) ...)
-(libtickdata-bars "demo" "5m")        ; ((:source "demo" :open-time ...) ...)
+(require 'tickdata)
+(tickdata-sources)                 ; ("demo")
+(tickdata-ticks "demo" 2)          ; ((:source "demo" :symbol "DEMO" ...) ...)
+(tickdata-bars "demo" "5m")        ; ((:source "demo" :open-time ...) ...)
 ```
 
 The installed package carries the module path from its flake build. While
@@ -130,15 +130,16 @@ hacking on the Rust side, build the module and point the loader at it:
 
 ```console
 $ nix build .#tickdata-module
-$ TICKDATA_MODULE_FILE=$(readlink -f result)/lib/libtickdata_module.so emacs -Q -L . -l libtickdata
+$ TICKDATA_MODULE_FILE=$(readlink -f result)/lib/libtickdata_module.so emacs -Q -L . -l tickdata
 ```
 
 Bars arrive as property lists with `:source`, `:symbol`, `:open-time`,
 `:close-time`, `:open`, `:high`, `:low`, `:close`, `:volume` and `:ticks`;
 times are RFC 3339 strings and decimals are strings.
 
-`libtickdata-config-file` and the `TICKDATA_*` variables select the configuration,
-exactly as for the CLI.
+`tickdata-config-file` and the `TICKDATA_*` variables select the configuration,
+exactly as for the CLI.  The crate already publishes `packages.tickdata` from
+the Nix flake, so the Elisp package is `packages.tickdata-emacs`.
 
 ## Development
 
@@ -149,7 +150,7 @@ $ nix flake check        # cargo tests, clippy, doctests, wheel import, ERT, lin
 $ nix fmt                # nixfmt, rustfmt, taplo
 $ nix build              # CLI, also `nix build .#tickdata-cli`
 $ nix build .#tickdata-doc
-$ nix build .#libtickdata
+$ nix build .#tickdata-emacs
 ```
 
 Rust formatting comes from `common.flakeModules.treefmt` and the edition from
