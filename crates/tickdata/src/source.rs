@@ -11,6 +11,15 @@ use crate::tick::Tick;
 pub trait TickSource: Iterator<Item = Result<Tick, SourceError>> {
     /// Name this source was configured under.
     fn name(&self) -> &str;
+
+    /// Rows the source could not read.
+    ///
+    /// A file-backed source skips a malformed row instead of failing the whole
+    /// read, so the caller can report what was dropped.  A source that cannot
+    /// produce a malformed row answers zero.
+    fn skipped(&self) -> u64 {
+        0
+    }
 }
 
 /// A source could not be built or could not produce a tick.
@@ -24,6 +33,15 @@ pub enum SourceError {
         /// What the kind expected.
         message: String,
     },
+
+    /// A file the source reads could not be used.
+    #[display("{path}: {message}")]
+    File {
+        /// The file, as the source named it.
+        path: String,
+        /// What went wrong.
+        message: String,
+    },
 }
 
 impl SourceError {
@@ -32,6 +50,15 @@ impl SourceError {
     pub fn invalid_option(name: impl Into<String>, message: impl Into<String>) -> Self {
         Self::InvalidOption {
             name: name.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Build a [`SourceError::File`].
+    #[must_use]
+    pub fn file(path: impl std::fmt::Display, message: impl Into<String>) -> Self {
+        Self::File {
+            path: path.to_string(),
             message: message.into(),
         }
     }

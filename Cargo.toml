@@ -36,6 +36,12 @@ tracing = "0.1"
 # Bars: the OHLCV payload is a decimal, and the cache stores the decimal's own
 # mantissa, so the values survive the round trip exactly.
 rust_decimal = { version = "1", features = ["serde"] }
+# A tick feed is a directory of vendor files; the header names the columns.
+csv = "1"
+glob = "0.3"
+arrow-array = "60"
+arrow-schema = "60"
+parquet = { version = "60", features = ["arrow"] }
 # The cache payload: a validated archive mapped rather than decoded, so a
 # windowed read touches pages instead of allocating bars.
 rkyv = { version = "0.8", features = ["std", "bytecheck"] }

@@ -78,7 +78,11 @@
             nativeBuildInputs = [
               pkgs.rustPlatform.maturinBuildHook
               python
+              # `parquet` links the C zstd, whose build script asks pkg-config
+              # for it and gives up when the command is absent.
+              pkgs.pkg-config
             ];
+            buildInputs = [ pkgs.zstd.dev ];
             buildAndTestSubdir = "crates/tickdata-py";
             PYO3_PYTHON = "${python}/bin/python3";
             # The cache keys carry the source this wheel was built from. Without
@@ -107,7 +111,13 @@
 
             # pyo3's build script needs an interpreter to determine the ABI;
             # the env hook makes the choice explicit for every member.
-            nativeBuildInputs = [ python ];
+            # `parquet` links the C zstd, so the build needs pkg-config and the
+            # library it asks for.
+            nativeBuildInputs = [
+              python
+              pkgs.pkg-config
+            ];
+            buildInputs = [ pkgs.zstd.dev ];
             env = {
               PYO3_PYTHON = "${python}/bin/python3";
               # The cache keys carry the source this build came from. A crane

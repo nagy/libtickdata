@@ -203,6 +203,8 @@ fn tick_plist<'e>(env: &'e Env, source: &str, tick: &Tick) -> Result<Value<'e>> 
         tick.price.as_f64().into_lisp(env)?,
         env.intern(":size")?,
         tick.size.as_f64().into_lisp(env)?,
+        env.intern(":side")?,
+        tick.side.map(tickdata::Side::as_str).into_lisp(env)?,
     ];
     env.list(&values)
 }

@@ -15,7 +15,7 @@
 
 use jiff::Timestamp;
 
-use crate::{Price, Quantity, SourceError, Symbol, Tick, TickSource, config::SourceConfig};
+use crate::{Price, Quantity, SourceError, Symbol, Tick, TickSource, config::SourceConfig, option};
 
 /// Kind name used in a `kind = "..."` config entry.
 pub const KIND: &str = "demo";
@@ -52,30 +52,25 @@ impl DemoSource {
     /// Returns [`SourceError::InvalidOption`] when an option has a type or a
     /// value the demo source cannot use.
     pub fn from_config(name: &str, config: &SourceConfig) -> Result<Self, SourceError> {
-        for key in config.options.keys() {
-            if !KNOWN_OPTIONS.contains(&key.as_str()) {
-                return Err(SourceError::invalid_option(key, "unknown option"));
-            }
-        }
+        option::reject_unknown(config, KNOWN_OPTIONS)?;
 
-        let symbol = option_str(config, "symbol")?.unwrap_or("DEMO");
-        let count = option_usize(config, "count", 5)?;
-        let interval_ms = option_i64(config, "interval_ms", 1000)?;
+        let symbol = option::string(config, "symbol")?.unwrap_or("DEMO");
+        let count = option::unsigned(config, "count", 5)?;
+        let interval_ms = option::integer(config, "interval_ms", 1000)?;
         if interval_ms < 0 {
             return Err(SourceError::invalid_option(
                 "interval_ms",
                 "expected a non-negative integer",
             ));
         }
-        let step = finite(option_f64(config, "step", 0.25)?, "step")?;
-        let price = Price::from_f64(finite(
-            option_f64(config, "start_price", 100.0)?,
-            "start_price",
-        )?)
-        .ok_or_else(|| SourceError::invalid_option("start_price", "expected a finite number"))?;
-        let size = Quantity::from_f64(finite(option_f64(config, "size", 1.0)?, "size")?)
+        let step = option::number(config, "step", 0.25)?;
+        let price =
+            Price::from_f64(option::number(config, "start_price", 100.0)?).ok_or_else(|| {
+                SourceError::invalid_option("start_price", "expected a finite number")
+            })?;
+        let size = Quantity::from_f64(option::number(config, "size", 1.0)?)
             .ok_or_else(|| SourceError::invalid_option("size", "expected a finite number"))?;
-        let start_ms = match option_str(config, "start")? {
+        let start_ms = match option::string(config, "start")? {
             None => 1_704_067_200_000,
             Some(text) => text
                 .parse::<Timestamp>()
@@ -143,60 +138,6 @@ impl DemoSource {
         })?;
         Ok(Some(tick))
     }
-}
-
-fn option<'a>(config: &'a SourceConfig, key: &str) -> Option<&'a toml::Value> {
-    config.options.get(key)
-}
-
-fn option_str<'a>(config: &'a SourceConfig, key: &str) -> Result<Option<&'a str>, SourceError> {
-    option(config, key).map_or(Ok(None), |value| {
-        value
-            .as_str()
-            .map(Some)
-            .ok_or_else(|| SourceError::invalid_option(key, "expected a string"))
-    })
-}
-
-fn finite(value: f64, key: &str) -> Result<f64, SourceError> {
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(SourceError::invalid_option(key, "expected a finite number"))
-    }
-}
-
-fn option_f64(config: &SourceConfig, key: &str, default: f64) -> Result<f64, SourceError> {
-    match option(config, key) {
-        None => Ok(default),
-        Some(toml::Value::Float(value)) => Ok(*value),
-        // An environment variable reaches the source as a string, and TOML
-        // spells a whole number as an integer. Parse the text rather than
-        // casting, so the conversion keeps the one code path.
-        Some(value) => value
-            .as_integer()
-            .map(|integer| integer.to_string())
-            .or_else(|| value.as_str().map(str::to_owned))
-            .and_then(|text| text.parse().ok())
-            .ok_or_else(|| SourceError::invalid_option(key, "expected a number")),
-    }
-}
-
-fn option_i64(config: &SourceConfig, key: &str, default: i64) -> Result<i64, SourceError> {
-    match option(config, key) {
-        None => Ok(default),
-        Some(toml::Value::Integer(value)) => Ok(*value),
-        Some(value) => value
-            .as_str()
-            .and_then(|text| text.parse().ok())
-            .ok_or_else(|| SourceError::invalid_option(key, "expected an integer")),
-    }
-}
-
-fn option_usize(config: &SourceConfig, key: &str, default: usize) -> Result<usize, SourceError> {
-    let value = option_i64(config, key, i64::try_from(default).unwrap_or(i64::MAX))?;
-    usize::try_from(value)
-        .map_err(|_| SourceError::invalid_option(key, "expected a non-negative integer"))
 }
 
 #[cfg(test)]

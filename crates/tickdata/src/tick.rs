@@ -191,6 +191,17 @@ pub enum Side {
     Sell,
 }
 
+impl Side {
+    /// The name the side is written by.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Buy => "buy",
+            Self::Sell => "sell",
+        }
+    }
+}
+
 impl std::str::FromStr for Side {
     type Err = UnknownSide;
 

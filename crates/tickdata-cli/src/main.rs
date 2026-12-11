@@ -226,15 +226,16 @@ fn read_ticks(
             })?;
         }
         Format::Csv => {
-            writeln!(out, "source,symbol,timestamp,price,size")?;
+            writeln!(out, "source,symbol,timestamp,price,size,side")?;
             for_each_tick(source.as_mut(), limit, |tick| {
                 writeln!(
                     out,
-                    "{name},{},{},{},{}",
+                    "{name},{},{},{},{},{}",
                     tick.symbol.as_str(),
                     tick.timestamp,
                     tick.price.as_f64(),
                     tick.size.as_f64(),
+                    tick.side.map_or("", tickdata::Side::as_str),
                 )?;
                 Ok(())
             })?;
@@ -361,18 +362,19 @@ fn for_each_tick(
 }
 
 fn write_table_header(out: &mut impl Write) -> Result<(), CliError> {
-    writeln!(out, "SOURCE\tSYMBOL\tTIMESTAMP\tPRICE\tSIZE")?;
+    writeln!(out, "SOURCE\tSYMBOL\tTIMESTAMP\tPRICE\tSIZE\tSIDE")?;
     Ok(())
 }
 
 fn write_table_row(out: &mut impl Write, source: &str, tick: &Tick) -> Result<(), CliError> {
     writeln!(
         out,
-        "{source}\t{}\t{}\t{}\t{}",
+        "{source}\t{}\t{}\t{}\t{}\t{}",
         tick.symbol.as_str(),
         tick.timestamp,
         tick.price.as_f64(),
         tick.size.as_f64(),
+        tick.side.map_or("", |side| side.as_str()),
     )?;
     Ok(())
 }
@@ -430,6 +432,8 @@ struct TickOutput<'a> {
     timestamp: tickdata::Timestamp,
     price: f64,
     size: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    side: Option<&'a str>,
 }
 
 impl<'a> TickOutput<'a> {
@@ -440,6 +444,7 @@ impl<'a> TickOutput<'a> {
             timestamp: tick.timestamp,
             price: tick.price.as_f64(),
             size: tick.size.as_f64(),
+            side: tick.side.map(tickdata::Side::as_str),
         }
     }
 }

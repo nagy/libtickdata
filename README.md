@@ -30,8 +30,45 @@ interval_ms = 1000
 ```
 
 `kind` selects the Rust implementation; every other key is passed to it
-untouched. The only kind today is `demo`, a deterministic synthetic feed used
-by the tests and bindings.
+untouched. Two kinds exist:
+
+| Kind | Produces |
+|---|---|
+| `demo` | a deterministic synthetic feed, for tests and for wiring a binding |
+| `files` | ticks read from CSV or Parquet files on disk |
+
+Two identical runs of `demo` produce the same ticks; `count` sets how many.
+
+### Reading files
+
+```toml
+[sources.es]
+kind = "files"
+paths = ["/data/ES-2024-*.csv", "/data/ES-trades.parquet"]
+symbol = "ES"
+```
+
+| Key | Meaning |
+|---|---|
+| `path` | one path or glob pattern |
+| `paths` | array of paths or glob patterns |
+| `symbol` | instrument for a file with no symbol column; a file that carries one must agree |
+| `timestamp_unit` | unit of a bare integer timestamp: `s`, `ms`, `us`, `ns` (default `ms`) |
+
+Columns are found by name, in either format: `price` and `timestamp` are
+required, `symbol`, `size` and `side` are optional, and a few common spellings
+(`quantity`, `qty`, `time`, `ts`, `ticker`, …) are accepted. A timestamp is RFC
+3339 or a bare integer in `timestamp_unit`.
+
+```csv
+symbol,price,size,side,timestamp
+ES,4775.25,2,buy,2024-01-01T00:00:00Z
+```
+
+Every file's ticks are merged and sorted by timestamp, so overlapping or
+out-of-order files still aggregate correctly. One series holds one instrument:
+a second symbol across the file set is an error. A row that cannot be read is
+skipped and logged, never fatal.
 
 Environment variables override the file and can define sources the file does
 not mention:

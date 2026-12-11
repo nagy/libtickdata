@@ -19,6 +19,11 @@ rkyv.workspace = true
 memmap2.workspace = true
 sha2.workspace = true
 rayon.workspace = true
+csv.workspace = true
+glob.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+parquet.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

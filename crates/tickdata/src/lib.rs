@@ -4,8 +4,9 @@
 //! A source definition names a *kind* and carries the rest of its table as
 //! untyped options. This crate owns the config file and environment lookup, the
 //! stable [`Tick`] shape, and the bar series a source produces. A kind owns how
-//! its ticks are produced and, later, how its input is parsed. Adding parser
-//! settings therefore does not change the interface every consumer uses.
+//! its ticks are produced and how its input is parsed — [`demo`] synthesizes a
+//! feed, [`feed`] reads CSV and Parquet files — so adding parser settings does
+//! not change the interface every consumer uses.
 //!
 //! # Examples
 //!
@@ -38,6 +39,7 @@ pub mod bar;
 pub mod bars;
 pub mod config;
 pub mod demo;
+pub mod feed;
 pub mod program_id;
 pub mod source;
 pub mod tick;
@@ -45,6 +47,7 @@ pub mod timeframe;
 
 mod bar_archive;
 mod cache;
+mod option;
 mod store;
 
 #[doc(inline)]
@@ -65,4 +68,4 @@ pub use tick::{Price, Quantity, Side, Symbol, TICK_SCALE_DP, Tick, Timestamp};
 pub use timeframe::{Timeframe, chain_sub_timeframe, parse_timeframe, timeframe_label};
 
 /// Source kinds this crate can build.
-pub const SOURCE_KINDS: &[&str] = &[demo::KIND];
+pub const SOURCE_KINDS: &[&str] = &[demo::KIND, feed::KIND];

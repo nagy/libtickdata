@@ -35,7 +35,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{TickSource, demo, source::SourceError};
+use crate::{TickSource, demo, feed, source::SourceError};
 
 /// Environment variable holding the config file path.
 pub const CONFIG_ENV: &str = "TICKDATA_CONFIG";
@@ -121,7 +121,7 @@ pub enum ConfigError {
     NoSources,
 
     /// The source implementation rejected its settings.
-    #[display("tick source configuration failed")]
+    #[display("{_0}")]
     Source(SourceError),
 
     /// A `TICKDATA_*` variable is malformed.
@@ -350,6 +350,7 @@ impl Config {
 
         match config.kind.as_str() {
             demo::KIND => Ok(Box::new(demo::DemoSource::from_config(name, config)?)),
+            feed::KIND => Ok(Box::new(feed::FileSource::from_config(name, config)?)),
             kind => Err(ConfigError::UnknownKind {
                 kind: kind.to_owned(),
                 supported: crate::SOURCE_KINDS.join(", "),
@@ -629,7 +630,7 @@ mod tests {
         };
 
         assert!(
-            matches!(error, ConfigError::UnknownKind { kind, supported } if kind == "nope" && supported == "demo")
+            matches!(error, ConfigError::UnknownKind { kind, supported } if kind == "nope" && supported == "demo, files")
         );
     }
 }
