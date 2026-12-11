@@ -103,7 +103,14 @@
         {
           nagy.rust = {
             enable = true;
-            src = ./.;
+            # The golden fixtures are data the CLI tests read at run time, and
+            # crane's cargo filter keeps `*.rs`, manifests and directories only.
+            # Handing in a filtered tree is the documented way to keep an asset.
+            cleanSource = false;
+            src = lib.cleanSourceWith {
+              src = ./.;
+              filter = path: type: craneLib.filterCargoSources path type || lib.hasInfix "/testdata/" path;
+            };
             inherit craneLib;
             inherit members;
             primary = "tickdata-cli";
