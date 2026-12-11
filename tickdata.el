@@ -26,8 +26,8 @@
 ;;; Commentary:
 
 ;; Library, not a mode.  The package loads a compiled Rust dynamic module and
-;; returns the configured tick sources, and the OHLCV bars they aggregate into,
-;; as Lisp data.  Configuration is shared
+;; returns the configured tick sources, the OHLCV bars they aggregate into, and
+;; the cached edges of a series, as Lisp data.  Configuration is shared
 ;; with the `tickdata' command and the Python bindings: a TOML file plus
 ;; TICKDATA_* environment variables.
 ;;
@@ -43,6 +43,7 @@
 (declare-function tickdata-module-sources "ext:tickdata-module" (&optional config))
 (declare-function tickdata-module-ticks "ext:tickdata-module" (source &optional limit config))
 (declare-function tickdata-module-bars "ext:tickdata-module" (source &optional timeframe config))
+(declare-function tickdata-module-bars-extent "ext:tickdata-module" (source &optional timeframe config))
 (declare-function tickdata-module-version "ext:tickdata-module" ())
 
 (defgroup tickdata nil
@@ -120,8 +121,8 @@ lookup apply.  Signals `tickdata-error' on a configuration or source failure."
 
 (defun tickdata-bars (source timeframe &optional config)
   "Return bars from SOURCE at TIMEFRAME as a list of property lists.
-TIMEFRAME is a count and a unit: \"30s\", \"1m\", \"5m\", \"1h\", \"4h\",
-\"1d\" or \"1w\".
+TIMEFRAME is a count and a unit (\"30s\", \"1m\", \"5m\", \"1h\", \"4h\", \"1d\",
+\"1w\"), or a label such as \"M15\" or \"H1\".
 
 Each property list has the keys `:source', `:symbol', `:open-time',
 `:close-time', `:open', `:high', `:low', `:close', `:volume' and `:ticks'.
@@ -132,6 +133,18 @@ CONFIG names a TOML file; when nil, `tickdata-config-file' and the automatic
 lookup apply.  Signals `tickdata-error' on a configuration, timeframe, or
 source failure."
   (tickdata--call #'tickdata-module-bars source timeframe (tickdata--config config)))
+
+(defun tickdata-bars-extent (source timeframe &optional config)
+  "Return the cached open and close instants of SOURCE at TIMEFRAME.
+TIMEFRAME is a count and a unit: \"30s\", \"1m\", \"5m\", \"1h\", \"4h\",
+\"1d\", \"1w\", or a label such as \"M15\" or \"H1\".
+
+The value is a property list with `:source', `:open-time' and `:close-time',
+or nil when no cached series exists.  This reads the cache only; run
+`tickdata-bars' first to populate it.  CONFIG names a TOML file; when nil,
+`tickdata-config-file' and the automatic lookup apply.  Signals
+`tickdata-error' on a configuration or timeframe failure."
+  (tickdata--call #'tickdata-module-bars-extent source timeframe (tickdata--config config)))
 
 (defun tickdata-version ()
   "Return the version of the loaded Rust module."

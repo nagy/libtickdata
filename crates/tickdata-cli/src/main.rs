@@ -13,8 +13,8 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tickdata::{
-    Config, ConfigError, LoadError, OhlcvBar, SourceConfig, SourceError, Tick, TickSource,
-    load_bars, load_bars_uncached, parse_timeframe,
+    Config, ConfigError, ExtentError, LoadError, OhlcvBar, SourceConfig, SourceError, Tick,
+    TickSource, bars_extent_result, load_bars, load_bars_uncached, parse_timeframe,
 };
 
 #[derive(Debug, Parser)]
@@ -55,13 +55,28 @@ enum Command {
         format: Format,
     },
 
+    /// Print the cached edges of one bar series without decoding it.
+    Extent {
+        /// Source to read; defaults to `TICKDATA_DEFAULT_SOURCE` or the first source.
+        #[arg(long, value_name = "NAME")]
+        source: Option<String>,
+
+        /// Bar timeframe: `30s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`, or `M15`, `H1`, `D1`, `W1`.
+        #[arg(long, default_value = "1m", value_name = "TIMEFRAME")]
+        timeframe: String,
+
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Json)]
+        format: Format,
+    },
+
     /// Read one bar series from a source and print it.
     Bars {
         /// Source to read; defaults to `TICKDATA_DEFAULT_SOURCE` or the first source.
         #[arg(long, value_name = "NAME")]
         source: Option<String>,
 
-        /// Bar timeframe: `30s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`.
+        /// Bar timeframe: `30s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`, or `M15`, `H1`, `D1`, `W1`.
         #[arg(long, default_value = "1m", value_name = "TIMEFRAME")]
         timeframe: String,
 
@@ -107,8 +122,17 @@ enum CliError {
     #[display("{_0}")]
     Bars(#[from] LoadError),
 
+    /// The cached extent could not be read.
+    #[display("{message}")]
+    #[from(ignore)]
+    NoExtent {
+        /// What went wrong and how to fix it.
+        #[error(ignore)]
+        message: String,
+    },
+
     /// The timeframe is not a count and a unit.
-    #[display("invalid timeframe `{text}` (expected e.g. `1m`, `4h`, `1d`)")]
+    #[display("invalid timeframe `{text}` (expected e.g. `1m`, `M15`, `4h`, `1d`)")]
     Timeframe {
         /// What the caller wrote.
         text: String,
@@ -166,6 +190,11 @@ fn run() -> Result<(), CliError> {
             limit,
             format,
         } => read_ticks(&config, source.as_deref(), limit, format),
+        Command::Extent {
+            source,
+            timeframe,
+            format,
+        } => read_extent(&config, source.as_deref(), &timeframe, format),
         Command::Bars {
             source,
             timeframe,
@@ -243,6 +272,81 @@ fn read_ticks(
     }
     out.flush()?;
     Ok(())
+}
+
+/// Print the cached edges of one bar series, or the hint that fills them.
+fn read_extent(
+    config: &Config,
+    source: Option<&str>,
+    timeframe: &str,
+    format: Format,
+) -> Result<(), CliError> {
+    let Some(name) = config.select_source(source).map(str::to_owned) else {
+        return Err(ConfigError::NoSources.into());
+    };
+    if !config.sources.contains_key(&name) {
+        return Err(ConfigError::UnknownSource { name }.into());
+    }
+    let timeframe = parse_timeframe(timeframe).ok_or_else(|| CliError::Timeframe {
+        text: timeframe.to_owned(),
+    })?;
+    let (open, close) = match bars_extent_result(config, &name, timeframe) {
+        Ok(edges) => edges,
+        Err(error) => {
+            return Err(extent_error(error, &name, &timeframe.to_string()));
+        }
+    };
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    match format {
+        Format::Json => {
+            serde_json::to_writer(
+                &mut out,
+                &ExtentOutput {
+                    source: &name,
+                    open_time: open.to_string(),
+                    close_time: close.to_string(),
+                },
+            )
+            .map_err(json_error)?;
+            writeln!(out)?;
+        }
+        Format::Table => {
+            writeln!(out, "SOURCE\tOPEN_TIME\tCLOSE_TIME")?;
+            writeln!(out, "{name}\t{open}\t{close}")?;
+        }
+        Format::Csv => {
+            writeln!(out, "source,open_time,close_time")?;
+            writeln!(out, "{name},{open},{close}")?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// Name the cause of a missing cached extent and the command that fills it.
+fn extent_error(error: ExtentError, source: &str, timeframe: &str) -> CliError {
+    let command = format!("tickdata bars --source {source} --timeframe {timeframe}");
+    let message = match error {
+        ExtentError::CacheDisabled => format!(
+            "the bar cache is disabled; unset TICKDATA_DISABLE_CACHE and run `{command}` to \
+             populate it"
+        ),
+        ExtentError::NoStore => {
+            "no Nix store is available; install Nix to cache an extent".to_owned()
+        }
+        ExtentError::UnknownSource => format!("unknown tick source `{source}`"),
+        ExtentError::NoKey => format!(
+            "the source has no cache key; check its `path`/`paths` and run `{command}` to \
+             populate it"
+        ),
+        ExtentError::NoEntry => format!(
+            "no cached extent for `{source}` at {timeframe}; run `{command}` to populate it (an \
+             empty series is not cached)"
+        ),
+    };
+    CliError::NoExtent { message }
 }
 
 /// Read one bar series and print it, one row per bar.
@@ -411,6 +515,13 @@ impl<'a> BarOutput<'a> {
             ticks: bar.tick_count,
         }
     }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ExtentOutput<'a> {
+    source: &'a str,
+    open_time: String,
+    close_time: String,
 }
 
 #[derive(Debug, serde::Serialize)]

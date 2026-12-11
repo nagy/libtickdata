@@ -4,13 +4,13 @@
 //! crate. Ticks arrive as `tickdata.Tick` objects with read-only attributes,
 //! bars as `tickdata.Bar` objects. Timestamps are RFC 3339 strings and bar
 //! values are decimal strings, so a price stays exact; trailing zeros are
-//! trimmed.
+//! trimmed. `tickdata.extent` returns the cached edges of a series.
 
 #![deny(unsafe_code)]
 
 use std::path::Path;
 
-use ::tickdata::{Config, ConfigError, OhlcvBar, Tick, load_bars, parse_timeframe};
+use ::tickdata::{Config, ConfigError, OhlcvBar, Tick, bars_extent, load_bars, parse_timeframe};
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
 
 /// One market tick.
@@ -127,9 +127,9 @@ impl PyBar {
 /// Read the bars of one source.
 ///
 /// `source` defaults to `TICKDATA_DEFAULT_SOURCE`, then to the first configured
-/// source. `timeframe` is a count and a unit (`30s`, `1m`, `4h`, `1d`, `1w`);
-/// `config` names a TOML file. The bar series is served from the cache when one
-/// exists.
+/// source. `timeframe` is a count and a unit (`30s`, `1m`, `4h`, `1d`, `1w`) or
+/// a label (`M15`, `H1`, `D1`, `W1`); `config` names a TOML file. The bar series
+/// is served from the cache when one exists.
 #[pyfunction]
 #[pyo3(signature = (source = None, timeframe = "1m", config = None))]
 #[allow(
@@ -144,11 +144,44 @@ fn bars(source: Option<String>, timeframe: &str, config: Option<String>) -> PyRe
         .ok_or_else(|| PyRuntimeError::new_err(ConfigError::NoSources.to_string()))?;
     let timeframe = parse_timeframe(timeframe).ok_or_else(|| {
         PyRuntimeError::new_err(format!(
-            "invalid timeframe {timeframe:?} (expected e.g. `1m`, `4h`, `1d`)"
+            "invalid timeframe {timeframe:?} (expected e.g. `1m`, `M15`, `4h`, `1d`)"
         ))
     })?;
     let bars = load_bars(&config, &name, timeframe).map_err(runtime)?;
     Ok(bars.iter().map(PyBar::from).collect())
+}
+
+/// Return the cached open and close instants of one bar series.
+///
+/// `None` on a cache miss. `source` defaults to `TICKDATA_DEFAULT_SOURCE`, then
+/// to the first configured source; `config` names a TOML file.
+#[pyfunction]
+#[pyo3(signature = (source = None, timeframe = "1m", config = None))]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "pyo3 converts arguments into the owned types its generated wrapper expects"
+)]
+fn extent(
+    source: Option<String>,
+    timeframe: &str,
+    config: Option<String>,
+) -> PyResult<Option<(String, String)>> {
+    let config = load(config.as_deref())?;
+    let name = config
+        .select_source(source.as_deref())
+        .map(str::to_owned)
+        .ok_or_else(|| PyRuntimeError::new_err(ConfigError::NoSources.to_string()))?;
+    if !config.sources.contains_key(&name) {
+        return Err(runtime(ConfigError::UnknownSource { name }));
+    }
+    let timeframe = parse_timeframe(timeframe).ok_or_else(|| {
+        PyRuntimeError::new_err(format!(
+            "invalid timeframe {timeframe:?} (expected e.g. `1m`, `M15`, `4h`, `1d`)"
+        ))
+    })?;
+    let extent = bars_extent(&config, &name, timeframe)
+        .map(|(open, close)| (open.to_string(), close.to_string()));
+    Ok(extent)
 }
 
 /// List the configured tick source names.
@@ -214,6 +247,7 @@ fn tickdata(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(sources, module)?)?;
     module.add_function(wrap_pyfunction!(ticks, module)?)?;
     module.add_function(wrap_pyfunction!(bars, module)?)?;
+    module.add_function(wrap_pyfunction!(extent, module)?)?;
     module.add_function(wrap_pyfunction!(version, module)?)?;
     Ok(())
 }

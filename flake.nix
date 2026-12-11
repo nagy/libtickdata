@@ -177,6 +177,8 @@
                 assert bar.open_time.endswith("Z"), bar.open_time
                 assert isinstance(bar.open, str), bar.open
                 assert bar.ticks == 1, bar.ticks
+                # The check owns no store, so the extent has no entry to read.
+                assert tickdata.extent("demo", "1m", config) is None
                 PY
 
                 # The check owns no store: aggregate instead of warning about one.

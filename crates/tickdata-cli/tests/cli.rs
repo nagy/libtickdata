@@ -446,3 +446,94 @@ step = 0.00000001
         String::from_utf8_lossy(&warm.stdout)
     );
 }
+
+#[test]
+fn extent_reads_the_entry_the_bars_run_wrote() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = directory.path().join("store");
+    let config = directory.path().join("config.toml");
+    fs::write(
+        &config,
+        r#"
+[sources.demo]
+kind = "demo"
+symbol = "CLI"
+count = 120
+"#,
+    )
+    .expect("write config");
+
+    let run = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tickdata"))
+            .arg("--config")
+            .arg(&config)
+            .args(arguments)
+            .env("NIX_STORE_DIR", &store)
+            .env_remove("TICKDATA_DISABLE_CACHE")
+            .output()
+            .expect("run tickdata")
+    };
+
+    let bars = run(&["bars", "--timeframe", "1m"]);
+    assert!(
+        bars.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bars.stderr)
+    );
+
+    let extent = run(&["extent", "--timeframe", "1m"]);
+    assert!(
+        extent.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&extent.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&extent.stdout).expect("json");
+    assert_eq!(value["source"], "demo");
+    assert_eq!(value["open_time"], "2024-01-01T00:00:00Z");
+    assert_eq!(value["close_time"], "2024-01-01T00:02:00Z");
+}
+
+#[test]
+fn extent_on_a_miss_names_the_command_that_populates_it() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = directory.path().join("store");
+    let config = directory.path().join("config.toml");
+    fs::write(&config, "[sources.demo]\nkind = \"demo\"\n").expect("write config");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tickdata"))
+        .arg("--config")
+        .arg(&config)
+        .args(["extent", "--timeframe", "1m"])
+        .env("NIX_STORE_DIR", &store)
+        .env_remove("TICKDATA_DISABLE_CACHE")
+        .output()
+        .expect("run tickdata");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no cached extent"), "stderr: {stderr}");
+    assert!(stderr.contains("tickdata bars"), "stderr: {stderr}");
+}
+
+#[test]
+fn extent_with_the_cache_off_names_the_switch() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let config = directory.path().join("config.toml");
+    fs::write(&config, "[sources.demo]\nkind = \"demo\"\n").expect("write config");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tickdata"))
+        .arg("--config")
+        .arg(&config)
+        .args(["extent", "--timeframe", "1m"])
+        .env("TICKDATA_DISABLE_CACHE", "1")
+        .output()
+        .expect("run tickdata");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("bar cache is disabled"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("TICKDATA_DISABLE_CACHE"),
+        "stderr: {stderr}"
+    );
+}

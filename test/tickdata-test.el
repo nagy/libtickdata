@@ -51,6 +51,19 @@
     (should (stringp (plist-get (car bars) :open)))
     (should (= (plist-get (car bars) :ticks) 3))))
 
+(ert-deftest tickdata-test-bars-extent-is-nil-without-a-cache ()
+  (let ((previous (getenv "TICKDATA_DISABLE_CACHE")))
+    (unwind-protect
+        (progn
+          (setenv "TICKDATA_DISABLE_CACHE" "1")
+          (should (null (tickdata-bars-extent "demo" "1m" tickdata-test-config))))
+      (setenv "TICKDATA_DISABLE_CACHE" previous))))
+
+(ert-deftest tickdata-test-bars-extent-rejects-a-bad-timeframe ()
+  (let ((error (should-error (tickdata-bars-extent "demo" "1y" tickdata-test-config)
+                             :type 'tickdata-error)))
+    (should (string-match-p "invalid timeframe" (error-message-string error)))))
+
 (ert-deftest tickdata-test-bars-reject-a-bad-timeframe ()
   (let ((error (should-error (tickdata-bars "demo" "1y" tickdata-test-config)
                              :type 'tickdata-error)))

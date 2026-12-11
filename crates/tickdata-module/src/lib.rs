@@ -126,12 +126,15 @@ fn bars(
     let Some(name) = config.select_source(source.as_deref()).map(str::to_owned) else {
         return signal(env, tickdata::ConfigError::NoSources);
     };
+    if !config.sources.contains_key(&name) {
+        return signal(env, tickdata::ConfigError::UnknownSource { name });
+    }
 
     let text = timeframe.as_deref().unwrap_or("1m");
     let Some(timeframe) = tickdata::parse_timeframe(text) else {
         return signal(
             env,
-            format!("invalid timeframe {text:?} (expected e.g. `1m`, `4h`, `1d`)"),
+            format!("invalid timeframe {text:?} (expected e.g. `1m`, `M15`, `4h`, `1d`)"),
         );
     };
 
@@ -145,6 +148,56 @@ fn bars(
     for bar in &bars {
         values.push(bar_plist(env, &name, bar)?);
     }
+    env.list(&values)
+}
+
+/// Return the cached open and close instants of one bar series.
+///
+/// The value is a property list with `:source`, `:open-time` and
+/// `:close-time`, or nil on a cache miss.
+#[defun]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the defun macro passes owned values; a borrowed signature would not match its \
+              conversion"
+)]
+fn bars_extent(
+    env: &Env,
+    source: Option<String>,
+    timeframe: Option<String>,
+    config: Option<String>,
+) -> Result<Value<'_>> {
+    let config = match load(config.as_deref()) {
+        Ok(config) => config,
+        Err(error) => return signal(env, error),
+    };
+
+    let Some(name) = config.select_source(source.as_deref()).map(str::to_owned) else {
+        return signal(env, tickdata::ConfigError::NoSources);
+    };
+    if !config.sources.contains_key(&name) {
+        return signal(env, tickdata::ConfigError::UnknownSource { name });
+    }
+
+    let text = timeframe.as_deref().unwrap_or("1m");
+    let Some(timeframe) = tickdata::parse_timeframe(text) else {
+        return signal(
+            env,
+            format!("invalid timeframe {text:?} (expected e.g. `1m`, `M15`, `4h`, `1d`)"),
+        );
+    };
+
+    let Some((open, close)) = tickdata::bars_extent(&config, &name, timeframe) else {
+        return env.intern("nil");
+    };
+    let values = vec![
+        env.intern(":source")?,
+        name.into_lisp(env)?,
+        env.intern(":open-time")?,
+        open.to_string().into_lisp(env)?,
+        env.intern(":close-time")?,
+        close.to_string().into_lisp(env)?,
+    ];
     env.list(&values)
 }
 
