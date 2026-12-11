@@ -10,11 +10,14 @@
 //! aggregates that result up.  The output matches a direct tick aggregation, and
 //! one cold load pre-warms the whole divisibility chain in the cache.
 
+use std::path::PathBuf;
+
 use crate::{
-    bar::{OhlcvBar, aggregate, aggregate_bars},
+    bar::{BarError, OhlcvBar, aggregate, aggregate_bars, aggregate_slice},
     cache,
     config::{Config, ConfigError},
-    source::SourceError,
+    feed,
+    source::{SourceError, TickSource},
     tick::Timestamp,
     timeframe::{Timeframe, chain_sub_timeframe},
 };
@@ -83,6 +86,30 @@ pub enum LoadError {
     Bar(#[from] crate::bar::BarError),
 }
 
+/// Why a cached bar extent could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, derive_more::Error)]
+pub enum ExtentError {
+    /// The bar cache is switched off.
+    #[display("the bar cache is disabled")]
+    CacheDisabled,
+
+    /// No Nix store is available to hold entries.
+    #[display("no Nix store is available")]
+    NoStore,
+
+    /// The source is not configured.
+    #[display("the source is not configured")]
+    UnknownSource,
+
+    /// The source's files cannot be read or hashed, so it has no cache key.
+    #[display("the source has no cache key because its files cannot be read or hashed")]
+    NoKey,
+
+    /// The cache has no entry for this series.
+    #[display("no entry holds this series")]
+    NoEntry,
+}
+
 impl From<SourceError> for LoadError {
     fn from(error: SourceError) -> Self {
         Self::Bar(crate::bar::BarError::from(error))
@@ -133,13 +160,21 @@ pub fn load_bars(
     if !cache::cache_enabled() {
         return load_bars_uncached(config, name, timeframe);
     }
-    let Some(digest) = cache::source_digest(name, source) else {
+    // Expand a file kind's globs once: the digest and the read must name the
+    // same files.  An expansion failure leaves no list, so the direct path
+    // reports it through `build_source`.
+    let inputs: Option<Vec<PathBuf>> = if source.kind == feed::KIND {
+        feed::inputs(source).ok()
+    } else {
+        None
+    };
+    let Some(digest) = cache::source_digest_with(name, source, inputs.as_deref()) else {
         // A file-backed source whose files cannot be hashed has no key, so no
         // entry can be read or written for it.  The direct path still answers,
         // and `build_source` reports the real failure.
         return load_bars_uncached(config, name, timeframe);
     };
-    load_bars_inner(config, name, timeframe, &digest)
+    load_bars_inner(config, name, timeframe, &digest, inputs.as_deref())
 }
 
 /// Load the bars of one configured source, reading and writing no cache.
@@ -157,7 +192,7 @@ pub fn load_bars_uncached(
     timeframe: Timeframe,
 ) -> Result<BarSeries, LoadError> {
     let mut source = config.build_source(name)?;
-    let bars = aggregate(&mut source, timeframe)?;
+    let bars = aggregate_source(&mut source, timeframe)?;
     Ok(BarSeries {
         bars,
         skipped: source.skipped(),
@@ -168,16 +203,49 @@ pub fn load_bars_uncached(
 ///
 /// Reads the cache only.  `None` on a miss, an unknown source, or a store that is
 /// not there — the caller then loads the bars to learn the same two instants.
+/// Use [`bars_extent_result`] when the reason for a miss matters.
 #[must_use]
 pub fn bars_extent(
     config: &Config,
     name: &str,
     timeframe: Timeframe,
 ) -> Option<(Timestamp, Timestamp)> {
-    let source = config.sources.get(name)?;
-    let digest = cache::source_digest(name, source)?;
-    let (open, close) = cache::try_load_extent(&digest, timeframe)?;
-    Some((instant(open)?, instant(close)?))
+    bars_extent_result(config, name, timeframe).ok()
+}
+
+/// [`bars_extent`] that names why the cache could not answer.
+///
+/// # Errors
+///
+/// [`ExtentError::CacheDisabled`] when the cache is switched off,
+/// [`ExtentError::NoStore`] when Nix is not installed, [`ExtentError::UnknownSource`]
+/// for an unconfigured name, [`ExtentError::NoKey`] when a file source's files
+/// cannot be read or hashed, and [`ExtentError::NoEntry`] when the store holds
+/// no entry for the series.
+pub fn bars_extent_result(
+    config: &Config,
+    name: &str,
+    timeframe: Timeframe,
+) -> Result<(Timestamp, Timestamp), ExtentError> {
+    if !cache::cache_enabled() {
+        return Err(ExtentError::CacheDisabled);
+    }
+    let source = config.sources.get(name).ok_or(ExtentError::UnknownSource)?;
+    if cache::cache_store().is_none() {
+        return Err(ExtentError::NoStore);
+    }
+    let inputs = if source.kind == feed::KIND {
+        Some(feed::inputs(source).map_err(|_| ExtentError::NoKey)?)
+    } else {
+        None
+    };
+    let digest =
+        cache::source_digest_with(name, source, inputs.as_deref()).ok_or(ExtentError::NoKey)?;
+    let (open, close) = cache::try_load_extent(&digest, timeframe).ok_or(ExtentError::NoEntry)?;
+    Ok((
+        instant(open).ok_or(ExtentError::NoEntry)?,
+        instant(close).ok_or(ExtentError::NoEntry)?,
+    ))
 }
 
 /// A nanosecond count as an instant.
@@ -192,6 +260,7 @@ fn load_bars_inner(
     name: &str,
     timeframe: Timeframe,
     digest: &[u8; 32],
+    inputs: Option<&[PathBuf]>,
 ) -> Result<BarSeries, LoadError> {
     if let Some((bars, skipped)) = cache::try_load(digest, timeframe) {
         return Ok(BarSeries { bars, skipped });
@@ -201,7 +270,7 @@ fn load_bars_inner(
     if cache::cache_store().is_some()
         && let Some(sub) = chain_sub_timeframe(timeframe)
     {
-        let chained = load_bars_inner(config, name, sub, digest)?;
+        let chained = load_bars_inner(config, name, sub, digest, inputs)?;
         let bars = aggregate_bars(chained.bars, timeframe)?;
         cache::store_cached(digest, timeframe, &bars, chained.skipped);
         return Ok(BarSeries {
@@ -209,11 +278,22 @@ fn load_bars_inner(
             skipped: chained.skipped,
         });
     }
-    let mut source = config.build_source(name)?;
-    let bars = aggregate(&mut source, timeframe)?;
+    let mut source = config.build_source_with_inputs(name, inputs)?;
+    let bars = aggregate_source(&mut source, timeframe)?;
     let skipped = source.skipped();
     cache::store_cached(digest, timeframe, &bars, skipped);
     Ok(BarSeries { bars, skipped })
+}
+
+/// Aggregate a source without cloning a series it already holds.
+fn aggregate_source(
+    source: &mut Box<dyn TickSource>,
+    timeframe: Timeframe,
+) -> Result<Vec<OhlcvBar>, BarError> {
+    if let Some(ticks) = source.ticks() {
+        return aggregate_slice(ticks, timeframe);
+    }
+    aggregate(&mut **source, timeframe)
 }
 
 #[cfg(test)]

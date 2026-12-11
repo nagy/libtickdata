@@ -20,6 +20,14 @@ pub trait TickSource: Iterator<Item = Result<Tick, SourceError>> {
     fn skipped(&self) -> u64 {
         0
     }
+
+    /// The whole series when the source already holds it.
+    ///
+    /// A caller that has this slice can aggregate without cloning every tick;
+    /// a streaming source answers `None` and uses the iterator.
+    fn ticks(&self) -> Option<&[Tick]> {
+        None
+    }
 }
 
 /// A source could not be built or could not produce a tick.

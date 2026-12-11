@@ -124,20 +124,33 @@ fn row_tick(
     options: &FileOptions<'_>,
 ) -> Option<Result<Tick, String>> {
     let price = price_column.get(row)?;
-    let instant = time_column.get(row, options.timestamp_unit)?;
+    let instant = time_column.get(row, options.timestamp_unit, options.timestamp_unit_explicit)?;
     let symbol = match symbol_column {
         Some(column) => {
             let text = column.get(row)?;
             if text.is_empty() {
                 return Some(Err("symbol is empty".to_owned()));
             }
-            Symbol::new(text)
+            match Symbol::new(text) {
+                Ok(symbol) => symbol,
+                Err(error) => return Some(Err(error.to_string())),
+            }
         }
-        None => Symbol::new(options.symbol?),
+        None => match Symbol::new(options.symbol?) {
+            Ok(symbol) => symbol,
+            Err(error) => return Some(Err(error.to_string())),
+        },
     };
-    let size = quantity_column.map_or_else(Quantity::zero, |column| {
-        column.get(row).map_or(Quantity::zero(), Quantity::new)
-    });
+    let size = match quantity_column {
+        Some(column) => match column.get(row) {
+            Some(quantity) => match Quantity::new(quantity) {
+                Ok(quantity) => quantity,
+                Err(error) => return Some(Err(error.to_string())),
+            },
+            None => Quantity::zero(),
+        },
+        None => Quantity::zero(),
+    };
     let parsed_side = match side_column {
         Some(column) => match column.get(row).filter(|text| !text.is_empty()) {
             None => None,
@@ -151,7 +164,10 @@ fn row_tick(
     Some(Ok(Tick {
         symbol,
         timestamp: instant,
-        price: Price::new(price),
+        price: match Price::new(price) {
+            Ok(price) => price,
+            Err(error) => return Some(Err(error.to_string())),
+        },
         size,
         side: parsed_side,
     }))
@@ -253,20 +269,22 @@ impl Times {
     }
 
     /// Row `row`'s instant, or `None` when it is null or out of range.
-    fn get(&self, row: usize, unit: TimestampUnit) -> Option<Timestamp> {
+    fn get(&self, row: usize, unit: TimestampUnit, explicit: bool) -> Option<Timestamp> {
         let nanos = match self {
             Self::Seconds(values) => count(values, row)?.checked_mul(1_000_000_000)?,
             Self::Milliseconds(values) => count(values, row)?.checked_mul(1_000_000)?,
             Self::Microseconds(values) => count(values, row)?.checked_mul(1_000)?,
             Self::Nanoseconds(values) => count(values, row)?,
             Self::Count(values) => {
+                let count = count(values, row)?;
+                super::warn_small_timestamp(count, unit, explicit);
                 let factor = match unit {
                     TimestampUnit::Second => 1_000_000_000,
                     TimestampUnit::Millisecond => 1_000_000,
                     TimestampUnit::Microsecond => 1_000,
                     TimestampUnit::Nanosecond => 1,
                 };
-                count(values, row)?.checked_mul(factor)?
+                count.checked_mul(factor)?
             }
         };
         Timestamp::from_nanosecond(nanos).ok()
@@ -294,11 +312,11 @@ impl Text {
         ))
     }
 
-    /// Row `row`'s text, or `None` when it is null.
+    /// Row `row`'s text, trimmed, or `None` when it is null.
     fn get(&self, row: usize) -> Option<&str> {
         match self {
-            Self::Utf8(values) => (!values.is_null(row)).then(|| values.value(row)),
-            Self::Large(values) => (!values.is_null(row)).then(|| values.value(row)),
+            Self::Utf8(values) => (!values.is_null(row)).then(|| values.value(row).trim()),
+            Self::Large(values) => (!values.is_null(row)).then(|| values.value(row).trim()),
         }
     }
 }

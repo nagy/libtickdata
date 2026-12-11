@@ -37,6 +37,12 @@ use crate::{
 /// Entries the durable store keeps before it drops the oldest.
 const MAX_ENTRIES: u64 = 512;
 
+/// The shape of the stored digest and its stamps.
+///
+/// Bump when [`hash_files`] or [`Fingerprint`] changes shape: a key that does
+/// not name this version would answer a new hash pass with an old digest.
+const DOMAIN: &str = "tickdata-file-digest v1";
+
 /// One memo entry: the stamps a digest was computed under, and the digest.
 type MemoEntry = (Vec<Fingerprint>, [u8; 32]);
 
@@ -84,6 +90,7 @@ fn digest_with(files: &[PathBuf], store: Option<&Path>) -> Option<[u8; 32]> {
 /// The key a path list is filed under: a hash of the paths themselves.
 fn paths_key(files: &[PathBuf]) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(DOMAIN.as_bytes());
     for file in files {
         hasher.update(file.as_os_str().as_encoded_bytes());
         hasher.update([0]);
@@ -311,6 +318,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn the_store_key_names_its_domain() {
+        let file = PathBuf::from("/tmp/a.csv");
+        let mut hasher = Sha256::new();
+        hasher.update(DOMAIN.as_bytes());
+        hasher.update(file.as_os_str().as_encoded_bytes());
+        hasher.update([0]);
+        assert_eq!(
+            paths_key(std::slice::from_ref(&file)),
+            hex_digest(&hasher.finalize().into())
+        );
     }
 
     #[test]

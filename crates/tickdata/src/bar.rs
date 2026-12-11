@@ -99,6 +99,20 @@ pub struct OhlcvBar {
     pub tick_count: u64,
 }
 
+impl OhlcvBar {
+    /// Whether the bar closed higher than it opened.
+    #[must_use]
+    pub fn is_green(&self) -> bool {
+        self.close > self.open
+    }
+
+    /// Whether the bar closed lower than it opened.
+    #[must_use]
+    pub fn is_red(&self) -> bool {
+        self.close < self.open
+    }
+}
+
 /// Aggregate a tick stream into OHLCV bars.
 ///
 /// Ticks must arrive in ascending timestamp order; a tick that lands in a
@@ -127,10 +141,10 @@ pub struct OhlcvBar {
 ///
 /// let tick = |second: i64, price: &str, side: Side| {
 ///     Ok(Tick::new(
-///         Symbol::new("BTCUSD"),
+///         Symbol::new("BTCUSD").expect("a valid symbol"),
 ///         Timestamp::from_second(second).expect("a second inside the jiff range"),
-///         Price::new(price.parse().expect("a decimal")),
-///         Quantity::new("1".parse().expect("a decimal")),
+///         Price::new(price.parse().expect("a decimal")).expect("a positive price"),
+///         Quantity::new("1".parse().expect("a decimal")).expect("a non-negative quantity"),
 ///     )
 ///     .with_side(side))
 /// };
@@ -174,10 +188,10 @@ pub fn aggregate(
 ///
 /// let tick = |second: i64, price: &str| {
 ///     Tick::new(
-///         Symbol::new("ES"),
+///         Symbol::new("ES").expect("a valid symbol"),
 ///         Timestamp::from_second(second).expect("a second inside the jiff range"),
-///         Price::new(price.parse().expect("a decimal")),
-///         Quantity::new("1".parse().expect("a decimal")),
+///         Price::new(price.parse().expect("a decimal")).expect("a positive price"),
+///         Quantity::new("1".parse().expect("a decimal")).expect("a non-negative quantity"),
 ///     )
 /// };
 /// let ticks = [tick(0, "100"), tick(90, "101")];
@@ -255,10 +269,10 @@ pub fn aggregate_slice(ticks: &[Tick], timeframe: Timeframe) -> Result<Vec<Ohlcv
 ///
 /// let tick = |second: i64, price: &str| {
 ///     Tick::new(
-///         Symbol::new("ES"),
+///         Symbol::new("ES").expect("a valid symbol"),
 ///         Timestamp::from_second(second).expect("a second inside the jiff range"),
-///         Price::new(price.parse().expect("a decimal")),
-///         Quantity::new("1".parse().expect("a decimal")),
+///         Price::new(price.parse().expect("a decimal")).expect("a positive price"),
+///         Quantity::new("1".parse().expect("a decimal")).expect("a non-negative quantity"),
 ///     )
 /// };
 /// let ticks = [tick(0, "100"), tick(60, "101"), tick(120, "99")];
@@ -448,12 +462,12 @@ fn normalize_bar(bar: &mut OhlcvBar) {
 
 /// Rescale a price to at least [`BAR_SCALE_DP`].
 fn normalize_price(price: Price) -> Price {
-    normalize(price.value()).map_or(price, Price::new)
+    normalize(price.value()).map_or(price, |value| Price::new(value).unwrap_or(price))
 }
 
 /// Rescale a quantity to at least [`BAR_SCALE_DP`].
 fn normalize_quantity(quantity: Quantity) -> Quantity {
-    normalize(quantity.value()).map_or(quantity, Quantity::new)
+    normalize(quantity.value()).map_or(quantity, |value| Quantity::new(value).unwrap_or(quantity))
 }
 
 /// The value at [`BAR_SCALE_DP`] places, or `None` when it already has them.
@@ -470,7 +484,7 @@ fn normalize(value: Decimal) -> Option<Decimal> {
 #[cfg(test)]
 fn tick(seconds: i64, price: f64, size: f64) -> Tick {
     Tick::new(
-        Symbol::new("TEST"),
+        Symbol::new("TEST").expect("a valid symbol"),
         Timestamp::from_second(seconds).expect("a second inside the jiff range"),
         Price::from_f64(price).expect("a finite price"),
         Quantity::from_f64(size).expect("a finite quantity"),
@@ -521,6 +535,21 @@ mod tests {
     }
 
     #[test]
+    fn a_bar_knows_its_colour() {
+        let green = aggregate_slice(&ticks_at(&[(0, 100.0), (10, 101.0)]), Timeframe::Minutes(1))
+            .unwrap()
+            .remove(0);
+        assert!(green.is_green());
+        assert!(!green.is_red());
+
+        let red = aggregate_slice(&ticks_at(&[(0, 101.0), (10, 100.0)]), Timeframe::Minutes(1))
+            .unwrap()
+            .remove(0);
+        assert!(red.is_red());
+        assert!(!red.is_green());
+    }
+
+    #[test]
     fn a_late_tick_is_dropped_not_merged_backwards() {
         // Ticks must arrive sorted; one that lands in a closed bucket would
         // otherwise rewrite a bar that is already behind us.
@@ -534,7 +563,7 @@ mod tests {
     #[test]
     fn a_second_instrument_is_an_error() {
         let mut ticks = ticks_at(&[(0, 100.0), (10, 101.0)]);
-        ticks[1].symbol = Symbol::new("OTHER");
+        ticks[1].symbol = Symbol::new("OTHER").expect("a valid symbol");
         let error = aggregate_slice(&ticks, Timeframe::Minutes(1)).unwrap_err();
         assert!(
             matches!(error, BarError::MixedSymbols { ref found, .. } if found == "OTHER"),
@@ -632,7 +661,7 @@ mod tests {
     fn merging_bars_of_two_symbols_is_an_error() {
         let mut bars = aggregate_slice(&ticks_at(&[(0, 100.0)]), Timeframe::Minutes(1)).unwrap();
         let mut other = bars.clone();
-        other[0].symbol = Symbol::new("OTHER");
+        other[0].symbol = Symbol::new("OTHER").expect("a valid symbol");
         bars.extend(other);
         let error = aggregate_bars(bars, Timeframe::Minutes(5)).unwrap_err();
         assert!(
@@ -647,7 +676,7 @@ mod tests {
         // can see the second instrument.
         let mut bars = aggregate_slice(&ticks_at(&[(0, 100.0)]), Timeframe::Minutes(1)).unwrap();
         let mut other = bars.clone();
-        other[0].symbol = Symbol::new("OTHER");
+        other[0].symbol = Symbol::new("OTHER").expect("a valid symbol");
         other[0].ts_open = instant_of(60 * 1_000_000_000).unwrap();
         bars.extend(other);
         let error = finish(bars, Timeframe::Minutes(1)).unwrap_err();
@@ -672,16 +701,16 @@ mod tests {
     fn a_text_price_keeps_its_digits_through_a_bar() {
         let ticks = [
             Tick::new(
-                Symbol::new("BTCUSD"),
+                Symbol::new("BTCUSD").expect("a valid symbol"),
                 Timestamp::from_second(0).unwrap(),
-                Price::new("98000.123456789".parse().unwrap()),
-                Quantity::new("1".parse().unwrap()),
+                Price::new("98000.123456789".parse().unwrap()).expect("a positive price"),
+                Quantity::new("1".parse().unwrap()).expect("a non-negative quantity"),
             ),
             Tick::new(
-                Symbol::new("BTCUSD"),
+                Symbol::new("BTCUSD").expect("a valid symbol"),
                 Timestamp::from_second(10).unwrap(),
-                Price::new("98000.987654321".parse().unwrap()),
-                Quantity::new("1".parse().unwrap()),
+                Price::new("98000.987654321".parse().unwrap()).expect("a positive price"),
+                Quantity::new("1".parse().unwrap()).expect("a non-negative quantity"),
             ),
         ];
         let bars = aggregate_slice(&ticks, Timeframe::Minutes(1)).unwrap();

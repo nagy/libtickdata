@@ -47,6 +47,7 @@ pub mod timeframe;
 
 mod bar_archive;
 mod cache;
+mod date;
 mod digest;
 mod fingerprint;
 mod option;
@@ -55,17 +56,22 @@ mod store;
 #[doc(inline)]
 pub use bar::{BAR_SCALE_DP, BarError, OhlcvBar, aggregate, aggregate_bars, aggregate_slice};
 #[doc(inline)]
-pub use bars::{BarSeries, LoadError, bars_extent, load_bars, load_bars_uncached};
+pub use bars::{
+    BarSeries, ExtentError, LoadError, bars_extent, bars_extent_result, load_bars,
+    load_bars_uncached,
+};
 #[doc(inline)]
 pub use cache::cache_enabled;
 #[doc(inline)]
 pub use config::{Config, ConfigError, SourceConfig};
 #[doc(inline)]
+pub use date::{Date, date_of, is_weekend};
+#[doc(inline)]
 pub use rust_decimal::Decimal;
 #[doc(inline)]
 pub use source::{SourceError, TickSource};
 #[doc(inline)]
-pub use tick::{Price, Quantity, Side, Symbol, TICK_SCALE_DP, Tick, Timestamp};
+pub use tick::{Price, Quantity, Side, Symbol, TICK_SCALE_DP, Tick, Timestamp, ValueError};
 #[doc(inline)]
 pub use timeframe::{Timeframe, chain_sub_timeframe, parse_timeframe, timeframe_label};
 

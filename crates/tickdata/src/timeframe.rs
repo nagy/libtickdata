@@ -106,7 +106,7 @@ impl std::fmt::Display for Timeframe {
 }
 
 /// Parse a timeframe written as a count and a unit: `30s`, `1m`, `4h`, `1d`,
-/// `1w`.
+/// `1w`, or in the label form `M15`, `H1`, `D1`, `W1`.
 ///
 /// # Examples
 ///
@@ -118,6 +118,11 @@ impl std::fmt::Display for Timeframe {
 ///     parse_timeframe("15m"),
 ///     Some(Timeframe::Minutes(15))
 /// ));
+/// assert!(matches!(
+///     parse_timeframe("M15"),
+///     Some(Timeframe::Minutes(15))
+/// ));
+/// assert!(matches!(parse_timeframe("H4"), Some(Timeframe::Hours(4))));
 /// assert!(parse_timeframe("0m").is_none());
 /// assert!(parse_timeframe("m").is_none());
 /// assert!(parse_timeframe("1y").is_none());
@@ -125,6 +130,21 @@ impl std::fmt::Display for Timeframe {
 #[must_use]
 pub fn parse_timeframe(text: &str) -> Option<Timeframe> {
     let text = text.trim();
+    if text.chars().next()?.is_ascii_uppercase() {
+        let mut chars = text.chars();
+        let unit = chars.next()?;
+        let count: u32 = chars.as_str().parse().ok()?;
+        if count == 0 {
+            return None;
+        }
+        return match unit {
+            'M' => Some(Timeframe::Minutes(count)),
+            'H' => Some(Timeframe::Hours(count)),
+            'D' => Some(Timeframe::Days(count)),
+            'W' => Some(Timeframe::Weeks(count)),
+            _ => None,
+        };
+    }
     let split = text.find(|c: char| !c.is_ascii_digit())?;
     let (digits, unit) = text.split_at(split);
     let count: u32 = digits.parse().ok()?;
@@ -257,7 +277,14 @@ mod tests {
             let timeframe = parse_timeframe(text).expect(text);
             assert_eq!(timeframe_label(timeframe), text);
         }
-        for text in ["", "0m", "m", "-1m", "1y", "1M", "1 m"] {
+        for text in ["M15", "H1", "D1", "W1"] {
+            assert!(parse_timeframe(text).is_some(), "{text:?}");
+        }
+        assert_eq!(parse_timeframe("M15"), Some(Timeframe::Minutes(15)));
+        assert_eq!(parse_timeframe("H4"), Some(Timeframe::Hours(4)));
+        assert_eq!(parse_timeframe("D1"), Some(Timeframe::Days(1)));
+        assert_eq!(parse_timeframe("W1"), Some(Timeframe::Weeks(1)));
+        for text in ["", "0m", "M0", "H0", "m", "-1m", "1y", "1M", "1 m"] {
             assert!(parse_timeframe(text).is_none(), "{text:?}");
         }
     }

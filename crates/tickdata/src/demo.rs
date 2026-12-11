@@ -66,10 +66,20 @@ impl DemoSource {
         let step = option::number(config, "step", 0.25)?;
         let price =
             Price::from_f64(option::number(config, "start_price", 100.0)?).ok_or_else(|| {
-                SourceError::invalid_option("start_price", "expected a finite number")
+                SourceError::invalid_option("start_price", "expected a finite positive number")
             })?;
-        let size = Quantity::from_f64(option::number(config, "size", 1.0)?)
-            .ok_or_else(|| SourceError::invalid_option("size", "expected a finite number"))?;
+        let size = Quantity::from_f64(option::number(config, "size", 1.0)?).ok_or_else(|| {
+            SourceError::invalid_option("size", "expected a finite non-negative number")
+        })?;
+        let ticks_after_first = count.saturating_sub(1);
+        #[allow(clippy::cast_precision_loss, reason = "a demo tick count is small")]
+        let final_price = step.mul_add(ticks_after_first as f64, price.as_f64());
+        if !final_price.is_finite() || final_price <= 0.0 {
+            return Err(SourceError::invalid_option(
+                "step",
+                "the price must stay positive for `count` ticks; adjust `start_price` or `step`",
+            ));
+        }
         let start_ms = match option::string(config, "start")? {
             None => 1_704_067_200_000,
             Some(text) => text
@@ -80,7 +90,8 @@ impl DemoSource {
 
         Ok(Self {
             name: name.to_owned(),
-            symbol: Symbol::new(symbol),
+            symbol: Symbol::new(symbol)
+                .map_err(|error| SourceError::invalid_option("symbol", error.to_string()))?,
             start_ms,
             interval_ms,
             price,
@@ -133,9 +144,8 @@ impl DemoSource {
         let tick = Tick::new(self.symbol.clone(), timestamp, self.price, self.size);
         self.remaining -= 1;
         self.emitted += 1;
-        self.price = Price::from_f64(self.price.as_f64() + self.step).ok_or_else(|| {
-            SourceError::invalid_option("count", "price leaves the decimal range")
-        })?;
+        self.price = Price::from_f64(self.price.as_f64() + self.step)
+            .ok_or_else(|| SourceError::invalid_option("step", "the price must stay positive"))?;
         Ok(Some(tick))
     }
 }
@@ -157,6 +167,25 @@ mod tests {
             error,
             crate::ConfigError::Source(SourceError::InvalidOption { name, .. }) if name == "symbl"
         ));
+    }
+
+    #[test]
+    fn a_step_that_walks_the_price_to_zero_is_rejected() {
+        let config = Config::parse(
+            "[sources.demo]\nkind = \"demo\"\nstart_price = 100\nstep = -250\ncount = 5\n",
+        )
+        .expect("parse");
+        let Err(error) = config.build_source("demo") else {
+            panic!("a price that cannot stay positive must be rejected");
+        };
+
+        assert!(
+            matches!(
+                error,
+                crate::ConfigError::Source(SourceError::InvalidOption { ref name, .. }) if name == "step"
+            ),
+            "{error}"
+        );
     }
 
     #[test]

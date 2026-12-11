@@ -289,7 +289,7 @@ fn decode_chunk(chunk: &ArchivedBarChunk) -> Option<Vec<OhlcvBar>> {
         warn!("ignoring a bar cache chunk whose columns disagree at {len} bars");
         return None;
     }
-    let symbol = Symbol::new(chunk.symbol.as_str());
+    let symbol = Symbol::new(chunk.symbol.as_str()).ok()?;
     let price_scale = chunk.price_scale.to_native();
     let volume_scale = chunk.volume_scale.to_native();
     let mut bars = Vec::with_capacity(len);
@@ -297,7 +297,7 @@ fn decode_chunk(chunk: &ArchivedBarChunk) -> Option<Vec<OhlcvBar>> {
         let price = |mantissa: i64| -> Option<Price> {
             Decimal::try_from_i128_with_scale(i128::from(mantissa), price_scale)
                 .ok()
-                .map(Price::new)
+                .and_then(|decimal| Price::new(decimal).ok())
         };
         let volume = chunk.volumes[i].to_native();
         bars.push(OhlcvBar {
@@ -314,7 +314,7 @@ fn decode_chunk(chunk: &ArchivedBarChunk) -> Option<Vec<OhlcvBar>> {
                     let decimal =
                         Decimal::try_from_i128_with_scale(i128::from(mantissa), volume_scale)
                             .ok()?;
-                    Quantity::new(decimal)
+                    Quantity::new(decimal).ok()?
                 }
             },
             ts_open: instant(chunk.ts_opens[i].to_native())?,
@@ -362,7 +362,7 @@ mod tests {
             .map(|i| {
                 let ts = start_ns + i64::try_from(i).unwrap() * MIN_NS;
                 OhlcvBar {
-                    symbol: Symbol::new("TEST"),
+                    symbol: Symbol::new("TEST").expect("a valid symbol"),
                     open: price(10_000),
                     high: price(10_100),
                     low: price(9_900),
@@ -377,7 +377,7 @@ mod tests {
     }
 
     fn price(mantissa: i128) -> Price {
-        Price::new(Decimal::from_i128_with_scale(mantissa, 2))
+        Price::new(Decimal::from_i128_with_scale(mantissa, 2)).expect("a positive price")
     }
 
     #[test]
@@ -396,7 +396,8 @@ mod tests {
         // A bar with no trades carries `Quantity::zero()`; a bar with volume
         // carries the decimal it was written with.
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
-        bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(15_000, 3));
+        bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(15_000, 3))
+            .expect("a non-negative quantity");
         let blob = encode(&bars, 0).expect("cacheable bars");
         let (decoded, skipped) = decode(&blob).expect("an archive");
         assert_eq!(skipped, 0);
@@ -410,7 +411,8 @@ mod tests {
         // A quote with eight decimals is ordinary crypto data; the column takes
         // the widest scale and rescales the rest up, which never rounds.
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
-        bars[1].close = Price::new(Decimal::from_i128_with_scale(10_055_500, 8));
+        bars[1].close =
+            Price::new(Decimal::from_i128_with_scale(10_055_500, 8)).expect("a positive price");
         let blob = encode(&bars, 0).expect("cacheable bars");
         assert_eq!(decode(&blob).expect("an archive").0, bars);
     }
@@ -418,8 +420,10 @@ mod tests {
     #[test]
     fn mixed_volume_scales_round_trip_exactly() {
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
-        bars[0].volume = Quantity::new(Decimal::from_i128_with_scale(37, 1));
-        bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(123_456_789, 8));
+        bars[0].volume =
+            Quantity::new(Decimal::from_i128_with_scale(37, 1)).expect("a non-negative quantity");
+        bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(123_456_789, 8))
+            .expect("a non-negative quantity");
         let blob = encode(&bars, 0).expect("cacheable bars");
         assert_eq!(decode(&blob).expect("an archive").0, bars);
         // A gap-fill series has no scale to take and every mantissa is zero.
@@ -434,7 +438,8 @@ mod tests {
         // A column entry is an `i64`; a value too wide for it is the one case
         // the entry refuses, and the caller then runs uncached.
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
-        bars[0].open = Price::new(Decimal::from_i128_with_scale(i128::from(i64::MAX) + 1, 0));
+        bars[0].open = Price::new(Decimal::from_i128_with_scale(i128::from(i64::MAX) + 1, 0))
+            .expect("a positive price");
         assert!(encode(&bars, 0).is_none());
     }
 

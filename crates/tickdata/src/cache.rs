@@ -10,11 +10,11 @@
 //! A key is a SHA-256 over [`crate::program_id`], the `ohlcv` domain, the
 //! source's content digest, and the timeframe in nanoseconds.  The source digest
 //! is a SHA-256 over the source's name, kind and option table *plus*, for a kind
-//! that reads files, the content digest of those files ([`source_digest`]).  So
+//! that reads files, the content digest of those files ([`source_digest_with`]).  So
 //! an edit to a source definition and an edit to a file it reads both name a
 //! different entry, and the old one stops being read.  A kind that reads
 //! something else — a socket, a window it slices — must add that input to
-//! [`source_digest`] too, or the first series it writes is served forever.
+//! [`source_digest_with`] too, or the first series it writes is served forever.
 //!
 //! The name an entry is filed under renders its duration in the largest unit
 //! that divides it, so one duration has one entry whatever `Timeframe` it
@@ -84,8 +84,29 @@ pub fn hex_digest(digest: &[u8; 32]) -> String {
 /// `None` when a file-backed source's files cannot be hashed — an unreadable
 /// file, a glob with no match.  The caller then runs without the cache, because
 /// an entry it cannot key is an entry it must not write or read.
+#[cfg(test)]
 #[must_use]
 pub fn source_digest(name: &str, config: &SourceConfig) -> Option<[u8; 32]> {
+    let inputs = if config.kind == crate::feed::KIND {
+        crate::feed::inputs(config).ok()
+    } else {
+        None
+    };
+    source_digest_with(name, config, inputs.as_deref())
+}
+
+/// The content digest of one source definition over a file list the caller
+/// already expanded.
+///
+/// `None` for a file-backed kind means the caller has no list to name, so no
+/// entry can be keyed.  Passing the list makes the digest and the read name the
+/// same files instead of expanding the globs twice.
+#[must_use]
+pub fn source_digest_with(
+    name: &str,
+    config: &SourceConfig,
+    inputs: Option<&[PathBuf]>,
+) -> Option<[u8; 32]> {
     let mut hasher = Sha256::new();
     hasher.update(name.as_bytes());
     hasher.update([0]);
@@ -96,7 +117,7 @@ pub fn source_digest(name: &str, config: &SourceConfig) -> Option<[u8; 32]> {
         hasher.update(b"=");
         hasher.update(value.to_string().as_bytes());
     }
-    match input_digest(config) {
+    match input_digest(config, inputs) {
         Inputs::None => hasher.update(b"\0inputs:none"),
         Inputs::Digest(digest) => {
             hasher.update(b"\0inputs:");
@@ -118,13 +139,15 @@ enum Inputs {
 }
 
 /// What a source's files contribute to its key.
-fn input_digest(config: &SourceConfig) -> Inputs {
+fn input_digest(config: &SourceConfig, inputs: Option<&[PathBuf]>) -> Inputs {
     if config.kind != crate::feed::KIND {
         return Inputs::None;
     }
-    crate::feed::inputs(config).map_or(Inputs::Unknown, |files| {
-        crate::digest::content_digest(&files).map_or(Inputs::Unknown, Inputs::Digest)
-    })
+    let digest = match inputs {
+        Some(files) => crate::digest::content_digest(files),
+        None => return Inputs::Unknown,
+    };
+    digest.map_or(Inputs::Unknown, Inputs::Digest)
 }
 
 /// The cache key of one series.
@@ -373,7 +396,7 @@ mod tests {
         let timeframe = Timeframe::Minutes(1);
         let path = series_path(&store, &digest, timeframe).expect("a duration");
         let ticks = [crate::Tick::new(
-            crate::Symbol::new("TEST"),
+            crate::Symbol::new("TEST").expect("a valid symbol"),
             crate::Timestamp::from_second(0).unwrap(),
             crate::Price::from_f64(100.0).expect("a finite price"),
             crate::Quantity::from_f64(1.0).expect("a finite quantity"),

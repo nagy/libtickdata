@@ -17,7 +17,11 @@
 //! | `path` | one path or glob pattern |
 //! | `paths` | array of paths or glob patterns |
 //! | `symbol` | instrument for a file that has no symbol column; a file that carries one must agree |
-//! | `timestamp_unit` | unit of a bare integer timestamp: `s`, `ms`, `us`, `ns` (default `ms`) |
+//! | `timestamp_unit` | unit of a bare integer timestamp: `s`, `ms`, `us`, `ns` (default `ns`) |
+//!
+//! A price must be positive, a size non-negative, and a symbol non-empty
+//! without whitespace; a row that breaks a rule is skipped and counted. A side
+//! reads `buy`/`sell` or `Bid`/`Ask` and writes back as `buy`/`sell`.
 //!
 //! A row that cannot be read is skipped and counted, never fatal: a vendor file
 //! with three broken lines is still a file worth loading. A file that yields no
@@ -33,6 +37,7 @@ mod parquet_file;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::Once,
 };
 
 use rayon::prelude::*;
@@ -87,26 +92,44 @@ impl FileSource {
     /// [`SourceError::File`] when a file cannot be read, holds no tick, or
     /// carries a second instrument.
     pub fn from_config(name: &str, config: &SourceConfig) -> Result<Self, SourceError> {
-        option::reject_unknown(config, KNOWN_OPTIONS)?;
-
-        let timestamp_unit = match option::string(config, "timestamp_unit")? {
-            None => TimestampUnit::Millisecond,
-            Some(text) => TimestampUnit::parse(text).ok_or_else(|| {
-                SourceError::invalid_option("timestamp_unit", "expected `s`, `ms`, `us` or `ns`")
-            })?,
-        };
-        let options = FileOptions {
-            symbol: option::string(config, "symbol")?,
-            timestamp_unit,
-        };
-
+        let options = FileOptions::from_config(config)?;
         let files = inputs(config)?;
+        Self::read(name, &options, &files)
+    }
+
+    /// Read the file set the caller already expanded.
+    ///
+    /// The cache key and the read must name the same files, so the loader
+    /// takes the list instead of expanding the globs a second time.
+    pub(crate) fn from_inputs(
+        name: &str,
+        config: &SourceConfig,
+        files: &[PathBuf],
+    ) -> Result<Self, SourceError> {
+        let options = FileOptions::from_config(config)?;
+        Self::read(name, &options, files)
+    }
+
+    /// Parse `files` and hold the merged series.
+    fn read(name: &str, options: &FileOptions<'_>, files: &[PathBuf]) -> Result<Self, SourceError> {
+        if files.is_empty() {
+            return Err(SourceError::invalid_option(
+                "path",
+                "no file matched, so there is no tick to read",
+            ));
+        }
         let parsed: Vec<Result<Loaded, SourceError>> =
-            files.par_iter().map(|path| load(path, &options)).collect();
+            files.par_iter().map(|path| load(path, options)).collect();
 
         let mut ticks: Vec<Tick> = Vec::new();
         let mut skipped = 0u64;
-        let mut symbol: Option<Symbol> = options.symbol.map(Symbol::new);
+        let mut symbol = match options.symbol {
+            Some(symbol) => Some(
+                Symbol::new(symbol)
+                    .map_err(|error| SourceError::invalid_option("symbol", error.to_string()))?,
+            ),
+            None => None,
+        };
         for (path, parsed) in files.iter().zip(parsed) {
             let Loaded {
                 ticks: file_ticks,
@@ -139,12 +162,6 @@ impl FileSource {
             skipped,
         })
     }
-
-    /// Every tick the read produced.
-    #[must_use]
-    pub fn ticks(&self) -> &[Tick] {
-        &self.ticks
-    }
 }
 
 impl TickSource for FileSource {
@@ -154,6 +171,10 @@ impl TickSource for FileSource {
 
     fn skipped(&self) -> u64 {
         self.skipped
+    }
+
+    fn ticks(&self) -> Option<&[Tick]> {
+        Some(&self.ticks)
     }
 }
 
@@ -208,6 +229,33 @@ pub(super) struct FileOptions<'a> {
     pub(super) symbol: Option<&'a str>,
     /// Unit of a bare integer timestamp.
     pub(super) timestamp_unit: TimestampUnit,
+    /// Whether the config named the unit, rather than taking the default.
+    pub(super) timestamp_unit_explicit: bool,
+}
+
+impl<'a> FileOptions<'a> {
+    /// Read the kind's option table.
+    fn from_config(config: &'a SourceConfig) -> Result<Self, SourceError> {
+        option::reject_unknown(config, KNOWN_OPTIONS)?;
+        let (timestamp_unit, timestamp_unit_explicit) =
+            match option::string(config, "timestamp_unit")? {
+                None => (TimestampUnit::Nanosecond, false),
+                Some(text) => (
+                    TimestampUnit::parse(text).ok_or_else(|| {
+                        SourceError::invalid_option(
+                            "timestamp_unit",
+                            "expected `s`, `ms`, `us` or `ns`",
+                        )
+                    })?,
+                    true,
+                ),
+            };
+        Ok(Self {
+            symbol: option::string(config, "symbol")?,
+            timestamp_unit,
+            timestamp_unit_explicit,
+        })
+    }
 }
 
 /// The unit a bare integer timestamp counts.
@@ -244,13 +292,35 @@ impl TimestampUnit {
 }
 
 /// An instant written as RFC 3339, or as a count in `unit`.
-pub(super) fn timestamp(text: &str, unit: TimestampUnit) -> Option<Timestamp> {
+pub(super) fn timestamp(text: &str, unit: TimestampUnit, explicit: bool) -> Option<Timestamp> {
     let text = text.trim();
     if let Ok(instant) = text.parse::<Timestamp>() {
         return Some(instant);
     }
     let count: i128 = text.parse().ok()?;
+    warn_small_timestamp(count, unit, explicit);
     Timestamp::from_nanosecond(unit.to_nanos(count)?).ok()
+}
+
+/// Warn once when a bare integer timestamp is small enough to be a coarser unit.
+///
+/// The nanosecond default is what existing dumps use, but a millisecond file
+/// that omits `timestamp_unit` would otherwise land in 1970 without a word.
+/// One warning per process is enough to point at the option.
+pub(super) fn warn_small_timestamp(count: i128, unit: TimestampUnit, explicit: bool) {
+    static WARNED: Once = Once::new();
+    if explicit || unit != TimestampUnit::Nanosecond {
+        return;
+    }
+    if count.unsigned_abs() >= 100_000_000_000_000_000 {
+        return;
+    }
+    WARNED.call_once(|| {
+        warn!(
+            "bare integer timestamps are read as nanoseconds by default; set `timestamp_unit` if \
+             this file counts seconds, milliseconds or microseconds"
+        );
+    });
 }
 
 /// A path or a glob pattern, expanded into the files it names.
@@ -424,8 +494,8 @@ mod tests {
     #[test]
     fn a_glob_names_every_file_it_matches() {
         let scratch = Scratch::new("glob");
-        scratch.write("es-1.csv", "timestamp,price\n1704067200000,100\n");
-        scratch.write("es-2.csv", "timestamp,price\n1704067260000,101\n");
+        scratch.write("es-1.csv", "timestamp,price\n1704067200000000000,100\n");
+        scratch.write("es-2.csv", "timestamp,price\n1704067260000000000,101\n");
         let ticks = read(&format!(
             "[sources.ticks]\nkind = \"files\"\npath = \"{}/es-*.csv\"\nsymbol = \"ES\"\n",
             scratch.0.display()
@@ -433,6 +503,20 @@ mod tests {
         .expect("a readable file set");
         assert_eq!(ticks.len(), 2);
         assert!(ticks.iter().all(|tick| tick.symbol.as_str() == "ES"));
+        assert_eq!(ticks[0].timestamp.as_second(), 1_704_067_200);
+    }
+
+    #[test]
+    fn a_timestamp_unit_option_overrides_the_nanosecond_default() {
+        let scratch = Scratch::new("timestamp-unit");
+        scratch.write("es.csv", "timestamp,price\n1704067200000,100\n");
+        let ticks = read(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}/es.csv\"\nsymbol = \
+             \"ES\"\ntimestamp_unit = \"ms\"\n",
+            scratch.0.display()
+        ))
+        .expect("a readable file");
+        assert_eq!(ticks[0].timestamp.as_second(), 1_704_067_200);
     }
 
     #[test]

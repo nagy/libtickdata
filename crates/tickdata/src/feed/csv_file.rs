@@ -14,6 +14,7 @@
 
 use std::{fs::File, io::BufReader, path::Path};
 
+use rayon::prelude::*;
 use rust_decimal::Decimal;
 use tracing::warn;
 
@@ -57,8 +58,23 @@ impl Columns {
     }
 }
 
+/// Smallest file worth splitting: below this the parse is not the cost.
+const PAR_CSV_MIN_BYTES: usize = 1 << 20;
+/// Largest file the chunked reader will hold in memory.
+const PAR_CSV_MAX_BYTES: usize = 512 << 20;
+/// Smallest chunk worth a worker.
+const PAR_CSV_MIN_CHUNK: usize = 1 << 16;
+
 /// Read one CSV file.
 pub(super) fn load(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, SourceError> {
+    if let Some(loaded) = load_chunked(path, options)? {
+        return Ok(loaded);
+    }
+    load_streaming(path, options)
+}
+
+/// Stream one CSV file, the path every file a chunk cannot split takes.
+fn load_streaming(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, SourceError> {
     let file =
         File::open(path).map_err(|error| SourceError::file(path.display(), error.to_string()))?;
     let mut reader = csv::ReaderBuilder::new()
@@ -70,13 +86,7 @@ pub(super) fn load(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, Sou
         .map_err(|error| SourceError::file(path.display(), error.to_string()))?
         .clone();
     let Some(columns) = Columns::of(&headers) else {
-        return Err(SourceError::file(
-            path.display(),
-            format!(
-                "no price or timestamp column in header {headers:?}; expected price,timestamp and \
-                 optionally symbol,size,side"
-            ),
-        ));
+        return Err(missing_columns(path, &headers));
     };
 
     let mut ticks = Vec::new();
@@ -101,6 +111,163 @@ pub(super) fn load(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, Sou
     Ok(Loaded { ticks, skipped })
 }
 
+/// Parse a large quote-free file in line-aligned chunks across the pool.
+///
+/// `None` means not eligible; the caller streams instead.  A split inside a
+/// quoted field could cut a row in half, so a file containing a double quote
+/// stays on the streaming path, and so does a file too small to amortize the
+/// workers or too large to hold in memory.
+fn load_chunked(path: &Path, options: &FileOptions<'_>) -> Result<Option<Loaded>, SourceError> {
+    load_chunked_over(path, options, PAR_CSV_MIN_BYTES)
+}
+
+/// [`load_chunked`] with an explicit size floor, so a test can force the split.
+fn load_chunked_over(
+    path: &Path,
+    options: &FileOptions<'_>,
+    min_bytes: usize,
+) -> Result<Option<Loaded>, SourceError> {
+    let len = match std::fs::metadata(path) {
+        Ok(metadata) => usize::try_from(metadata.len()).unwrap_or(usize::MAX),
+        Err(_) => return Ok(None),
+    };
+    if len < min_bytes || len > PAR_CSV_MAX_BYTES {
+        return Ok(None);
+    }
+    if contains_byte(path, b'"') {
+        return Ok(None);
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return Ok(None);
+    };
+    if bytes.contains(&b'"') {
+        // The file changed between the scan and the read; stream it instead.
+        return Ok(None);
+    }
+    let Some(header_end) = bytes.iter().position(|byte| *byte == b'\n') else {
+        return Ok(None);
+    };
+    let headers = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .flexible(true)
+        .from_reader(&bytes[..header_end])
+        .headers()
+        .map_err(|error| SourceError::file(path.display(), error.to_string()))?
+        .clone();
+    let Some(columns) = Columns::of(&headers) else {
+        return Err(missing_columns(path, &headers));
+    };
+
+    let body = &bytes[header_end + 1..];
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut line = 2usize;
+    while start < body.len() {
+        let mut end = start.saturating_add(PAR_CSV_MIN_CHUNK).min(body.len());
+        if end < body.len() {
+            if let Some(newline) = body[end..].iter().position(|byte| *byte == b'\n') {
+                end += newline + 1;
+            } else {
+                end = body.len();
+            }
+        }
+        ranges.push((start, end, line));
+        #[allow(
+            clippy::naive_bytecount,
+            reason = "one pass over the chunk, and no bytecount dependency for it"
+        )]
+        let newlines = body[start..end]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count();
+        line += newlines;
+        start = end;
+    }
+
+    let parts: Vec<(Vec<Tick>, u64)> = ranges
+        .par_iter()
+        .map(|&(start, end, line)| parse_chunk(&body[start..end], path, &columns, options, line))
+        .collect();
+    let mut loaded = Loaded {
+        ticks: Vec::new(),
+        skipped: 0,
+    };
+    for (ticks, skipped) in parts {
+        loaded.ticks.extend(ticks);
+        loaded.skipped += skipped;
+    }
+    Ok(Some(loaded))
+}
+
+/// Whether `path` contains `needle`, read in bounded windows.
+///
+/// A large quoted file must not be loaded whole just to learn that a split
+/// would cut a field in half, so the scan runs before the read.
+fn contains_byte(path: &Path, needle: u8) -> bool {
+    use std::io::Read as _;
+
+    let Ok(mut file) = File::open(path) else {
+        return true;
+    };
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return false,
+            Ok(read) => {
+                if buffer[..read].contains(&needle) {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Parse one line-aligned body chunk that carries no header.
+fn parse_chunk(
+    text: &[u8],
+    path: &Path,
+    columns: &Columns,
+    options: &FileOptions<'_>,
+    first_line: usize,
+) -> (Vec<Tick>, u64) {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(text);
+    let mut ticks = Vec::new();
+    let mut skipped = 0u64;
+    for (index, record) in reader.records().enumerate() {
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => {
+                warn!("{}: line {}: {error}", path.display(), first_line + index);
+                skipped += 1;
+                continue;
+            }
+        };
+        match row(&record, columns, options) {
+            Ok(tick) => ticks.push(tick),
+            Err(reason) => {
+                warn!("{}: line {}: {reason}", path.display(), first_line + index);
+                skipped += 1;
+            }
+        }
+    }
+    (ticks, skipped)
+}
+
+/// The error for a header that names no price or timestamp column.
+fn missing_columns(path: &Path, headers: &csv::StringRecord) -> SourceError {
+    SourceError::file(
+        path.display(),
+        format!(
+            "no price or timestamp column in header {headers:?}; expected price,timestamp and \
+             optionally symbol,size,side"
+        ),
+    )
+}
+
 /// One record as a tick, or why it is not one.
 fn row(
     record: &csv::StringRecord,
@@ -116,6 +283,7 @@ fn row(
     let instant = timestamp(
         field(columns.timestamp).ok_or("missing timestamp")?,
         options.timestamp_unit,
+        options.timestamp_unit_explicit,
     )
     .ok_or("timestamp is not RFC 3339 or an integer in the configured unit")?;
     let symbol = match columns.symbol {
@@ -124,13 +292,14 @@ fn row(
             if text.is_empty() {
                 return Err("symbol is empty".to_owned());
             }
-            Symbol::new(text)
+            Symbol::new(text).map_err(|error| error.to_string())?
         }
         None => Symbol::new(
             options
                 .symbol
                 .ok_or("no symbol column and no `symbol` option")?,
-        ),
+        )
+        .map_err(|error| error.to_string())?,
     };
     let quantity = match columns.size {
         Some(index) => {
@@ -138,8 +307,10 @@ fn row(
                 .filter(|text| !text.is_empty())
                 .map_or(Ok(Quantity::zero()), |text| {
                     text.parse::<Decimal>()
-                        .map(Quantity::new)
                         .map_err(|_| "size is not a decimal".to_owned())
+                        .and_then(|quantity| {
+                            Quantity::new(quantity).map_err(|error| error.to_string())
+                        })
                 })?
         }
         None => Quantity::zero(),
@@ -155,7 +326,7 @@ fn row(
     Ok(Tick {
         symbol,
         timestamp: instant,
-        price: Price::new(price),
+        price: Price::new(price).map_err(|error| error.to_string())?,
         size: quantity,
         side: parsed_side,
     })
@@ -163,7 +334,7 @@ fn row(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
+    use std::{fmt::Write as _, io::Write as _};
 
     use super::*;
     use crate::feed::TimestampUnit;
@@ -183,6 +354,7 @@ mod tests {
         let options = FileOptions {
             symbol,
             timestamp_unit: TimestampUnit::Millisecond,
+            timestamp_unit_explicit: true,
         };
         let loaded = load(&path, &options);
         std::fs::remove_file(&path).expect("a removable temp file");
@@ -271,5 +443,99 @@ mod tests {
         .expect("a readable file");
         // The file read itself cannot check the option; the merge does.
         assert_eq!(loaded.ticks[0].symbol.as_str(), "ES");
+    }
+
+    #[test]
+    fn bid_and_ask_are_the_same_sides_as_sell_and_buy() {
+        let loaded = read(
+            "sides",
+            "timestamp,price,symbol,side\n2024-01-01T00:00:00Z,100,ES,Bid\n2024-01-01T00:00:01Z,\
+             101,ES,Ask\n",
+            None,
+        )
+        .expect("a readable file");
+        assert_eq!(loaded.skipped, 0);
+        assert_eq!(loaded.ticks[0].side, Some(Side::Buy));
+        assert_eq!(loaded.ticks[1].side, Some(Side::Sell));
+    }
+
+    #[test]
+    fn a_non_positive_price_or_negative_size_is_skipped() {
+        let loaded = read(
+            "values",
+            "timestamp,price,size,symbol\n2024-01-01T00:00:00Z,-1,1,ES\n2024-01-01T00:00:01Z,100,\
+             -2,ES\n2024-01-01T00:00:02Z,0,1,ES\n2024-01-01T00:00:03Z,101,0,ES\n",
+            None,
+        )
+        .expect("a readable file");
+        assert_eq!(loaded.ticks.len(), 1);
+        assert_eq!(loaded.ticks[0].size, Quantity::zero());
+        assert_eq!(loaded.skipped, 3);
+    }
+
+    #[test]
+    fn a_large_quote_free_file_is_split_in_order() {
+        let mut csv = String::from("timestamp,price,symbol\n");
+        for row in 0..4_000_u64 {
+            let nanos = 1_704_067_200_000_000_000 + row * 1_000_000_000;
+            writeln!(csv, "{nanos},{},ES", 100 + row % 7).expect("writing to a String never fails");
+        }
+        let path = std::env::temp_dir().join(format!(
+            "tickdata-csv-chunked-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock after the epoch")
+                .as_nanos()
+        ));
+        std::fs::write(&path, &csv).expect("a written file");
+        let options = FileOptions {
+            symbol: None,
+            timestamp_unit: TimestampUnit::Nanosecond,
+            timestamp_unit_explicit: false,
+        };
+        let loaded = load_chunked_over(&path, &options, 1)
+            .expect("a readable file")
+            .expect("the file is eligible for chunking");
+        let streamed = load_streaming(&path, &options).expect("a readable file");
+        std::fs::remove_file(&path).expect("a removable temp file");
+
+        assert_eq!(loaded.ticks.len(), 4_000);
+        assert_eq!(loaded.skipped, 0);
+        assert_eq!(loaded.ticks, streamed.ticks);
+        assert_eq!(loaded.skipped, streamed.skipped);
+        assert!(
+            loaded
+                .ticks
+                .windows(2)
+                .all(|pair| pair[0].timestamp <= pair[1].timestamp),
+            "chunks must concatenate in file order"
+        );
+    }
+
+    #[test]
+    fn a_quoted_file_stays_on_the_streaming_path() {
+        let csv = "timestamp,price,note\n2024-01-01T00:00:00Z,100,\"a, b\"\n";
+        let path = std::env::temp_dir().join(format!(
+            "tickdata-csv-quoted-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock after the epoch")
+                .as_nanos()
+        ));
+        std::fs::write(&path, csv).expect("a written file");
+        let options = FileOptions {
+            symbol: Some("ES"),
+            timestamp_unit: TimestampUnit::Nanosecond,
+            timestamp_unit_explicit: false,
+        };
+        assert!(
+            load_chunked_over(&path, &options, 1)
+                .expect("a readable header")
+                .is_none(),
+            "a quoted field must not be split"
+        );
+        std::fs::remove_file(&path).expect("a removable temp file");
     }
 }
