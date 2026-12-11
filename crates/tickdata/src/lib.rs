@@ -47,6 +47,8 @@ pub mod timeframe;
 
 mod bar_archive;
 mod cache;
+mod digest;
+mod fingerprint;
 mod option;
 mod store;
 

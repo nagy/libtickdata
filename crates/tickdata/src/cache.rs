@@ -9,11 +9,12 @@
 //!
 //! A key is a SHA-256 over [`crate::program_id`], the `ohlcv` domain, the
 //! source's content digest, and the timeframe in nanoseconds.  The source digest
-//! is a SHA-256 over the source's name, kind and option table, so any edit to a
-//! source definition names a different entry and the old one stops being read.
-//! It covers the option table and nothing else: a kind whose output depends on
-//! something outside it — a file it reads, a window it slices — must add that
-//! input to [`source_digest`], or the first series it writes is served forever.
+//! is a SHA-256 over the source's name, kind and option table *plus*, for a kind
+//! that reads files, the content digest of those files ([`source_digest`]).  So
+//! an edit to a source definition and an edit to a file it reads both name a
+//! different entry, and the old one stops being read.  A kind that reads
+//! something else — a socket, a window it slices — must add that input to
+//! [`source_digest`] too, or the first series it writes is served forever.
 //!
 //! The name an entry is filed under renders its duration in the largest unit
 //! that divides it, so one duration has one entry whatever `Timeframe` it
@@ -70,13 +71,21 @@ pub fn hex_digest(digest: &[u8; 32]) -> String {
         })
 }
 
-/// The content digest of one source definition.
+/// The content digest of one source definition and, for a file-backed kind, of
+/// the files it reads.
 ///
 /// Name, kind and options are hashed with separators so two definitions cannot
 /// hash alike by concatenation (`["ab","c"]` and `["a","bc"]`).  The option table
-/// is ordered, so the digest does not depend on how the file was written.
+/// is ordered, so the digest does not depend on how the file was written.  What
+/// the options alone cannot say is what the files hold: a feed is edited by
+/// writing a file, not by editing the config, so the files' own content digest
+/// joins the key.
+///
+/// `None` when a file-backed source's files cannot be hashed — an unreadable
+/// file, a glob with no match.  The caller then runs without the cache, because
+/// an entry it cannot key is an entry it must not write or read.
 #[must_use]
-pub fn source_digest(name: &str, config: &SourceConfig) -> [u8; 32] {
+pub fn source_digest(name: &str, config: &SourceConfig) -> Option<[u8; 32]> {
     let mut hasher = Sha256::new();
     hasher.update(name.as_bytes());
     hasher.update([0]);
@@ -87,7 +96,35 @@ pub fn source_digest(name: &str, config: &SourceConfig) -> [u8; 32] {
         hasher.update(b"=");
         hasher.update(value.to_string().as_bytes());
     }
-    hasher.finalize().into()
+    match input_digest(config) {
+        Inputs::None => hasher.update(b"\0inputs:none"),
+        Inputs::Digest(digest) => {
+            hasher.update(b"\0inputs:");
+            hasher.update(digest);
+        }
+        Inputs::Unknown => return None,
+    }
+    Some(hasher.finalize().into())
+}
+
+/// The part of a source key its input files contribute.
+enum Inputs {
+    /// The kind reads no file, so its output follows from its options.
+    None,
+    /// The digest of every file the kind reads.
+    Digest([u8; 32]),
+    /// The kind reads files, and their content cannot be hashed right now.
+    Unknown,
+}
+
+/// What a source's files contribute to its key.
+fn input_digest(config: &SourceConfig) -> Inputs {
+    if config.kind != crate::feed::KIND {
+        return Inputs::None;
+    }
+    crate::feed::inputs(config).map_or(Inputs::Unknown, |files| {
+        crate::digest::content_digest(&files).map_or(Inputs::Unknown, Inputs::Digest)
+    })
 }
 
 /// The cache key of one series.
@@ -206,6 +243,7 @@ fn warn_once(error: &StoreError) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Config;
 
     fn source(kind: &str, options: &[(&str, toml::Value)]) -> SourceConfig {
         let mut table = toml::Table::new();
@@ -294,13 +332,43 @@ mod tests {
         assert!(series_path(&store, &digest, Timeframe::Seconds(0)).is_none());
     }
 
+    /// The key a file-backed source is cached under moves with its files, not
+    /// only with its config: a feed is edited by writing a file.
+    #[test]
+    fn a_file_source_key_follows_the_bytes() {
+        let dir = std::env::temp_dir().join(format!("tickdata-cache-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a creatable scratch directory");
+        let file = dir.join("ticks.csv");
+        std::fs::write(&file, "timestamp,price\n2024-01-01T00:00:00Z,100\n")
+            .expect("a written file");
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
+            file.display()
+        ))
+        .expect("a valid config");
+        let source = &config.sources["ticks"];
+        let first = source_digest("ticks", source).expect("a digest");
+        assert_eq!(source_digest("ticks", source), Some(first));
+
+        // A second row moves both the mtime and the size stamp.
+        std::fs::write(
+            &file,
+            "timestamp,price\n2024-01-01T00:00:00Z,100\n2024-01-01T00:01:00Z,101\n",
+        )
+        .expect("a written file");
+        let second = source_digest("ticks", source).expect("a digest");
+        assert_ne!(first, second);
+
+        std::fs::remove_dir_all(&dir).expect("a removable scratch directory");
+    }
+
     /// A round trip through a scratch store, so the test never touches the
     /// machine's own.
     #[test]
     fn a_series_round_trips_through_a_scratch_store() {
         let dir = std::env::temp_dir().join(format!("tickdata-cache-test-{}", std::process::id()));
         let store = Store::at(&dir);
-        let digest = source_digest("demo", &source("demo", &[]));
+        let digest = source_digest("demo", &source("demo", &[])).expect("a digest");
         let timeframe = Timeframe::Minutes(1);
         let path = series_path(&store, &digest, timeframe).expect("a duration");
         let ticks = [crate::Tick::new(

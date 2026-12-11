@@ -69,7 +69,18 @@ pub fn load_bars(
         .ok_or_else(|| ConfigError::UnknownSource {
             name: name.to_owned(),
         })?;
-    let digest = cache::source_digest(name, source);
+    // The digest is a content hash of every file a source reads, so a run with
+    // the cache switched off must not pay for one; the direct path it takes has
+    // no key to compute.
+    if !cache::cache_enabled() {
+        return load_bars_uncached(config, name, timeframe);
+    }
+    let Some(digest) = cache::source_digest(name, source) else {
+        // A file-backed source whose files cannot be hashed has no key, so no
+        // entry can be read or written for it.  The direct path still answers,
+        // and `build_source` reports the real failure.
+        return load_bars_uncached(config, name, timeframe);
+    };
     load_bars_inner(config, name, timeframe, &digest)
 }
 
@@ -102,7 +113,7 @@ pub fn bars_extent(
     timeframe: Timeframe,
 ) -> Option<(Timestamp, Timestamp)> {
     let source = config.sources.get(name)?;
-    let digest = cache::source_digest(name, source);
+    let digest = cache::source_digest(name, source)?;
     let (open, close) = cache::try_load_extent(&digest, timeframe)?;
     Some((instant(open)?, instant(close)?))
 }

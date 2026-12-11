@@ -89,16 +89,6 @@ impl FileSource {
     pub fn from_config(name: &str, config: &SourceConfig) -> Result<Self, SourceError> {
         option::reject_unknown(config, KNOWN_OPTIONS)?;
 
-        let mut patterns = option::strings(config, "paths")?;
-        if let Some(single) = option::string(config, "path")? {
-            patterns.insert(0, single.to_owned());
-        }
-        if patterns.is_empty() {
-            return Err(SourceError::invalid_option(
-                "path",
-                "one of `path` or `paths` is required",
-            ));
-        }
         let timestamp_unit = match option::string(config, "timestamp_unit")? {
             None => TimestampUnit::Millisecond,
             Some(text) => TimestampUnit::parse(text).ok_or_else(|| {
@@ -110,7 +100,7 @@ impl FileSource {
             timestamp_unit,
         };
 
-        let files = expand(&patterns)?;
+        let files = inputs(config)?;
         let parsed: Vec<Result<Loaded, SourceError>> =
             files.par_iter().map(|path| load(path, &options)).collect();
 
@@ -180,6 +170,29 @@ impl Iterator for FileSource {
         let remaining = self.ticks.len() - self.index;
         (remaining, Some(remaining))
     }
+}
+
+/// The files this config reads, without reading them.
+///
+/// The cache keys a source on the bytes its files hold, and it needs that key
+/// before deciding whether to read them at all, so expansion has to stand alone.
+///
+/// # Errors
+///
+/// [`SourceError::InvalidOption`] when no path is configured, a pattern is
+/// invalid, or a literal path names no file.
+pub(crate) fn inputs(config: &SourceConfig) -> Result<Vec<PathBuf>, SourceError> {
+    let mut patterns = option::strings(config, "paths")?;
+    if let Some(single) = option::string(config, "path")? {
+        patterns.insert(0, single.to_owned());
+    }
+    if patterns.is_empty() {
+        return Err(SourceError::invalid_option(
+            "path",
+            "one of `path` or `paths` is required",
+        ));
+    }
+    expand(&patterns)
 }
 
 /// What one file contributed.
