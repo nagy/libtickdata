@@ -53,12 +53,19 @@ symbol = "ES"
 | `path` | one path or glob pattern |
 | `paths` | array of paths or glob patterns |
 | `symbol` | instrument for a file with no symbol column; a file that carries one must agree |
-| `timestamp_unit` | unit of a bare integer timestamp: `s`, `ms`, `us`, `ns` (default `ms`) |
+| `timestamp_unit` | unit of a bare integer timestamp: `s`, `ms`, `us`, `ns` (default `ns`) |
 
 Columns are found by name, in either format: `price` and `timestamp` are
 required, `symbol`, `size` and `side` are optional, and a few common spellings
 (`quantity`, `qty`, `time`, `ts`, `ticker`, …) are accepted. A timestamp is RFC
-3339 or a bare integer in `timestamp_unit`.
+3339 or a bare integer in `timestamp_unit`; a bare integer defaults to
+nanoseconds, and a value too small for a modern nanosecond epoch logs one
+warning so a millisecond file is not silently placed in 1970. `side` reads `buy`, `sell`, `bid` or `ask`, and writes back as
+`buy` or `sell`.
+
+A price must be positive, a size non-negative, and a symbol non-empty without
+whitespace. A row that breaks one of those rules is skipped and counted, never
+silently turned into a tick.
 
 ```csv
 symbol,price,size,side,timestamp
@@ -105,7 +112,8 @@ writes comma-separated rows with one. Diagnostics go to stderr and honour
 ## Bars
 
 A source's ticks aggregate into OHLCV bars at any timeframe written as a count
-and a unit: `30s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`.
+and a unit (`30s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`) or in the label
+form (`M15`, `H1`, `D1`, `W1`).
 
 ```console
 $ tickdata bars --source demo --timeframe 5m
@@ -116,6 +124,17 @@ Bars carry decimal prices, so a JSON or CSV row renders them as strings with
 trailing zeros trimmed, which keeps a value exact across a cold and a cached
 run. Ticks are `f64`; a tick value is rounded to eight decimal places on its way
 into a bar.
+
+The `extent` command reads only the cached edges, without decoding the bars:
+
+```console
+$ tickdata extent --source demo --timeframe 5m
+{"source":"demo","open_time":"2024-01-01T00:00:00Z","close_time":"2024-01-01T00:05:00Z"}
+```
+
+A miss names its cause (cache off, no store, no source key, or no entry) and,
+for an empty cache, the `bars` command that populates it. An empty series is
+not cached.
 
 Buckets follow the timeframe's own anchor: the Unix epoch for seconds through
 days, the Monday after it for weeks. Empty buckets are dropped, so a series has
@@ -150,6 +169,8 @@ $ python -c 'import tickdata; print(tickdata.ticks("demo", 1))'
 `tickdata.bars(source=None, timeframe="1m", config=None)` returns
 `tickdata.Bar` objects whose `open_time` and `close_time` are RFC 3339 strings
 and whose `open`, `high`, `low`, `close` and `volume` are decimal strings.
+`tickdata.extent(source=None, timeframe="1m", config=None)` returns the
+cached `(open_time, close_time)` strings, or `None` on a miss.
 The wheel is at `result/dist/*.whl`.
 
 ## Emacs
@@ -161,6 +182,7 @@ The Elisp library loads the compiled dynamic module on first use:
 (tickdata-sources)                 ; ("demo")
 (tickdata-ticks "demo" 2)          ; ((:source "demo" :symbol "DEMO" ...) ...)
 (tickdata-bars "demo" "5m")        ; ((:source "demo" :open-time ...) ...)
+(tickdata-bars-extent "demo" "5m") ; (:source "demo" :open-time ... :close-time ...)
 ```
 
 The installed package carries the module path from its flake build. While
@@ -173,7 +195,8 @@ $ TICKDATA_MODULE_FILE=$(readlink -f result)/lib/libtickdata_module.so emacs -Q 
 
 Bars arrive as property lists with `:source`, `:symbol`, `:open-time`,
 `:close-time`, `:open`, `:high`, `:low`, `:close`, `:volume` and `:ticks`;
-times are RFC 3339 strings and decimals are strings.
+times are RFC 3339 strings and decimals are strings. `tickdata-bars-extent`
+returns the cached `:source`, `:open-time` and `:close-time`, or nil on a miss.
 
 `tickdata-config-file` and the `TICKDATA_*` variables select the configuration,
 exactly as for the CLI.  The crate already publishes `packages.tickdata` from
