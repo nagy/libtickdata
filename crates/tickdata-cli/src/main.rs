@@ -264,6 +264,9 @@ fn read_bars(
     } else {
         load_bars(config, &name, timeframe)?
     };
+    if bars.skipped > 0 {
+        tracing::warn!("{} input row(s) skipped", bars.skipped);
+    }
 
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());

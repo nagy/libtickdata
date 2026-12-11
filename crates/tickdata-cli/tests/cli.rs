@@ -292,6 +292,100 @@ count = 120
 }
 
 #[test]
+fn the_cache_switch_also_skips_the_digest() {
+    // Keying an entry the run will never read or write costs a full read of
+    // every input file, which is the cost the switch exists to avoid.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let ticks = directory.path().join("ticks.csv");
+    fs::write(
+        &ticks,
+        "timestamp,price,symbol\n2024-01-01T00:00:00Z,100,ES\n",
+    )
+    .expect("write ticks");
+    let config = directory.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[sources.es]\nkind = \"files\"\npath = \"{}\"\n",
+            ticks.display()
+        ),
+    )
+    .expect("write config");
+    let digests = directory.path().join("digests");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tickdata"))
+        .arg("--config")
+        .arg(&config)
+        .args(["bars", "--timeframe", "1m"])
+        .env("TICKDATA_DISABLE_CACHE", "1")
+        .env("TICKDATA_DIGEST_STORE", &digests)
+        .output()
+        .expect("run tickdata");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!digests.exists(), "a cache-off run has no digest to file");
+}
+
+#[test]
+fn a_warm_run_reports_the_rows_the_cold_one_skipped() {
+    // The count lives in the cache entry, so a hit warns like the read that
+    // wrote it; the store is per-process scratch, so the two runs are the only
+    // ones using it.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = directory.path().join("store");
+    let ticks = directory.path().join("ticks.csv");
+    let csv = "timestamp,price,symbol
+2024-01-01T00:00:00Z,100,ES
+2024-01-01T00:00:30Z,not-a-price,ES
+2024-01-01T00:01:10Z,101,ES
+";
+    fs::write(&ticks, csv).expect("write ticks");
+    let config = directory.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[sources.es]\nkind = \"files\"\npath = \"{}\"\n",
+            ticks.display()
+        ),
+    )
+    .expect("write config");
+
+    let mut first_stdout = Vec::new();
+    for run_number in 0..2 {
+        let output = Command::new(env!("CARGO_BIN_EXE_tickdata"))
+            .arg("--config")
+            .arg(&config)
+            .args(["bars", "--timeframe", "1m"])
+            .env("NIX_STORE_DIR", &store)
+            .env_remove("TICKDATA_DISABLE_CACHE")
+            .output()
+            .expect("run tickdata");
+        assert!(
+            output.status.success(),
+            "run {run_number}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("1 input row(s) skipped"),
+            "run {run_number} stderr: {stderr}"
+        );
+        if run_number == 0 {
+            first_stdout = output.stdout;
+            assert!(
+                fs::read_dir(&store).expect("the scratch store").count() > 0,
+                "a cold run writes its entry"
+            );
+        } else {
+            assert_eq!(output.stdout, first_stdout, "the second run is a hit");
+        }
+    }
+}
+
+#[test]
 fn a_bad_timeframe_is_named() {
     let directory = tempfile::tempdir().expect("temp dir");
     let config = directory.path().join("config.toml");

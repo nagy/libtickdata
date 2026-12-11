@@ -51,7 +51,7 @@ use crate::{
 /// rkyv writes the root object at the *end* of the buffer, so this is not a
 /// prefix of the blob: an archive is recognised by validating it, and the field
 /// is the cheap self-check that the validation landed on ours.
-const MAGIC: &[u8; 7] = b"TDTBAR\x01";
+const MAGIC: &[u8; 7] = b"TDTBAR\x02";
 
 /// Bars per archived chunk.
 ///
@@ -65,6 +65,9 @@ const CHUNK_BARS: usize = 32 * 1024;
 struct BarArchive {
     /// [`MAGIC`], so a blob of another form cannot pass the byte check.
     magic: [u8; 7],
+    /// Rows the source skipped on the way to these bars, so a cache hit reports
+    /// what a cold read would.
+    skipped: u64,
     /// The bars, in time order.
     chunks: Vec<BarChunk>,
 }
@@ -98,10 +101,11 @@ struct BarChunk {
 /// values are rescaled up, which never rounds.  The whole entry is written at
 /// once, so the store path is atomic: a reader that finds the path finds every
 /// bar.
-pub fn encode(bars: &[OhlcvBar]) -> Option<Vec<u8>> {
+pub fn encode(bars: &[OhlcvBar], skipped: u64) -> Option<Vec<u8>> {
     let chunks = chunks_of(bars)?;
     let archive = BarArchive {
         magic: *MAGIC,
+        skipped,
         chunks,
     };
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&archive).ok()?;
@@ -208,16 +212,16 @@ fn aligned<T>(bytes: &[u8], read: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> 
 /// The chunks decode in parallel into one allocation, written straight into the
 /// slice it will keep, so the output is the series the aggregation wrote whatever
 /// the core count.
-pub fn decode(blob: &[u8]) -> Option<Vec<OhlcvBar>> {
+pub fn decode(blob: &[u8]) -> Option<(Vec<OhlcvBar>, u64)> {
     with_archive(blob, decode_archive).flatten()
 }
 
-/// Every bar of a validated archive.
-fn decode_archive(archived: &ArchivedBarArchive) -> Option<Vec<OhlcvBar>> {
+/// Every bar of a validated archive, and the count it recorded.
+fn decode_archive(archived: &ArchivedBarArchive) -> Option<(Vec<OhlcvBar>, u64)> {
     let chunks: Vec<&ArchivedBarChunk> = archived.chunks.iter().collect();
     let decoded: Vec<Option<Vec<OhlcvBar>>> =
         chunks.par_iter().map(|chunk| decode_chunk(chunk)).collect();
-    assemble(decoded)
+    Some((assemble(decoded)?, archived.skipped.to_native()))
 }
 
 /// The chunks' bars in the one vector the readers index.
@@ -381,20 +385,21 @@ mod tests {
         // Past two chunk boundaries, so the chunk list is not a single element
         // and the concatenation is not the identity by construction.
         let bars = minutes(1_767_225_600 * 1_000_000_000, 2 * CHUNK_BARS + 7);
-        let blob = encode(&bars).expect("cacheable bars");
+        let blob = encode(&bars, 0).expect("cacheable bars");
         let chunks = with_archive(&blob, |archived| archived.chunks.len()).expect("an archive");
         assert_eq!(chunks, 3);
-        assert_eq!(decode(&blob).expect("an archive"), bars);
+        assert_eq!(decode(&blob).expect("an archive").0, bars);
     }
 
     #[test]
     fn zero_volume_comes_back_as_the_exact_zero() {
-        // A gap-fill bar carries `Quantity::zero()`; a bar with volume carries
-        // the decimal it was written with.
+        // A bar with no trades carries `Quantity::zero()`; a bar with volume
+        // carries the decimal it was written with.
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
         bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(15_000, 3));
-        let blob = encode(&bars).expect("cacheable bars");
-        let decoded = decode(&blob).expect("an archive");
+        let blob = encode(&bars, 0).expect("cacheable bars");
+        let (decoded, skipped) = decode(&blob).expect("an archive");
+        assert_eq!(skipped, 0);
         assert_eq!(decoded[0].volume, Quantity::zero());
         assert_eq!(decoded[0].volume.value().scale(), 0);
         assert_eq!(decoded[1].volume, bars[1].volume);
@@ -406,8 +411,8 @@ mod tests {
         // the widest scale and rescales the rest up, which never rounds.
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
         bars[1].close = Price::new(Decimal::from_i128_with_scale(10_055_500, 8));
-        let blob = encode(&bars).expect("cacheable bars");
-        assert_eq!(decode(&blob).expect("an archive"), bars);
+        let blob = encode(&bars, 0).expect("cacheable bars");
+        assert_eq!(decode(&blob).expect("an archive").0, bars);
     }
 
     #[test]
@@ -415,11 +420,11 @@ mod tests {
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
         bars[0].volume = Quantity::new(Decimal::from_i128_with_scale(37, 1));
         bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(123_456_789, 8));
-        let blob = encode(&bars).expect("cacheable bars");
-        assert_eq!(decode(&blob).expect("an archive"), bars);
+        let blob = encode(&bars, 0).expect("cacheable bars");
+        assert_eq!(decode(&blob).expect("an archive").0, bars);
         // A gap-fill series has no scale to take and every mantissa is zero.
         assert!(
-            encode(&minutes(0, 2)).is_some(),
+            encode(&minutes(0, 2), 0).is_some(),
             "all-zero volumes are cacheable"
         );
     }
@@ -430,7 +435,7 @@ mod tests {
         // the entry refuses, and the caller then runs uncached.
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
         bars[0].open = Price::new(Decimal::from_i128_with_scale(i128::from(i64::MAX) + 1, 0));
-        assert!(encode(&bars).is_none());
+        assert!(encode(&bars, 0).is_none());
     }
 
     #[test]
@@ -441,6 +446,7 @@ mod tests {
         let bars = minutes(1_767_225_600 * 1_000_000_000, 2);
         let mut archive = BarArchive {
             magic: *MAGIC,
+            skipped: 0,
             chunks: vec![BarChunk::of(&bars, 2, 0).unwrap()],
         };
         archive.chunks[0].tick_counts.pop();
@@ -454,7 +460,7 @@ mod tests {
         // read copies a misaligned buffer into an aligned one rather than calling
         // the entry corrupt.
         let bars = minutes(1_767_225_600 * 1_000_000_000, 4);
-        let blob = encode(&bars).expect("cacheable bars");
+        let blob = encode(&bars, 0).expect("cacheable bars");
         let mut shifted = vec![0u8];
         shifted.extend_from_slice(&blob);
         let misaligned = &shifted[1..];
@@ -463,7 +469,7 @@ mod tests {
                 .is_multiple_of(std::mem::align_of::<ArchivedBarArchive>())
         );
         assert_eq!(
-            decode(misaligned).expect("an archive"),
+            decode(misaligned).expect("an archive").0,
             bars,
             "a misaligned blob reads the same bars"
         );
@@ -479,7 +485,7 @@ mod tests {
     #[test]
     fn a_damaged_blob_is_a_miss_not_a_panic() {
         let bars = minutes(1_767_225_600 * 1_000_000_000, 8);
-        let blob = encode(&bars).expect("cacheable bars");
+        let blob = encode(&bars, 0).expect("cacheable bars");
         let half = &blob[..blob.len() / 2];
         assert!(decode(half).is_none());
         let mut flipped = blob.clone();
@@ -498,18 +504,27 @@ mod tests {
         // byte check will *not* catch the change, because two layouts of the same
         // shape both validate.
         let bars = minutes(1_767_225_600 * 1_000_000_000, 3);
-        let blob = encode(&bars).expect("cacheable bars");
+        let blob = encode(&bars, 0).expect("cacheable bars");
         assert_eq!(
             crate::cache::hex_digest(&Sha256::digest(&blob).into()),
-            "12e4c7d21661532002c910abef00651219049e27c28a256d2fcda1fea4099758",
+            "8e8f52ba0daf89b30605ee9d269d8f1dfbfdeb7b023afb3224a04a6e799535b9",
             "archive layout moved: bump MAGIC's version byte and CACHE_EPOCH"
         );
     }
 
     #[test]
+    fn the_skipped_count_survives_a_hit() {
+        // A cache hit reports what the cold read would have: the rows the
+        // source could not parse.
+        let bars = minutes(1_767_225_600 * 1_000_000_000, 2);
+        let blob = encode(&bars, 7).expect("cacheable bars");
+        assert_eq!(decode(&blob).expect("an archive"), (bars, 7));
+    }
+
+    #[test]
     fn extent_is_the_first_open_and_the_last_close() {
         let bars = minutes(1_767_225_600 * 1_000_000_000, 2 * CHUNK_BARS + 7);
-        let blob = encode(&bars).expect("cacheable bars");
+        let blob = encode(&bars, 0).expect("cacheable bars");
         let first = bars.first().unwrap();
         let last = bars.last().unwrap();
         assert_eq!(

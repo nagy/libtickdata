@@ -135,10 +135,11 @@ fn bars(
         );
     };
 
-    let bars: Vec<OhlcvBar> = match tickdata::load_bars(&config, &name, timeframe) {
-        Ok(bars) => bars,
+    let series = match tickdata::load_bars(&config, &name, timeframe) {
+        Ok(series) => series,
         Err(error) => return signal(env, error),
     };
+    let bars: Vec<OhlcvBar> = series.into_bars();
 
     let mut values = Vec::with_capacity(bars.len());
     for bar in &bars {

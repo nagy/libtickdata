@@ -172,13 +172,14 @@ fn series_path(store: &Store, digest: &[u8; 32], timeframe: Timeframe) -> Option
 /// Load cached bars for `digest` at `timeframe`, if an entry exists.
 ///
 /// Returns `None` on any cache miss, including no store, an entry that fails to
-/// validate, or one whose columns disagree.
-pub fn try_load(digest: &[u8; 32], timeframe: Timeframe) -> Option<Vec<OhlcvBar>> {
+/// validate, or one whose columns disagree.  A hit carries the count of rows the
+/// original read skipped, so a warm run reports what a cold one would.
+pub fn try_load(digest: &[u8; 32], timeframe: Timeframe) -> Option<(Vec<OhlcvBar>, u64)> {
     let store = cache_store()?;
     let path = series_path(&store, digest, timeframe)?;
     let blob = Store::map(&path)?;
-    if let Some(bars) = bar_archive::decode(&blob) {
-        return Some(bars);
+    if let Some(cached) = bar_archive::decode(&blob) {
+        return Some(cached);
     }
     // A path the store already holds is never rewritten, so a damaged entry
     // would be a miss on every later run; drop it where the store is ours to
@@ -208,14 +209,14 @@ pub fn try_load_extent(digest: &[u8; 32], timeframe: Timeframe) -> Option<(i64, 
 /// cache entry is an optimization, so a stopped daemon or a keyed-out client must
 /// not fail a command that already has its answer.  An empty series, or one
 /// whose decimal mantissa does not fit a column entry, is not cached at all.
-pub fn store_cached(digest: &[u8; 32], timeframe: Timeframe, bars: &[OhlcvBar]) {
+pub fn store_cached(digest: &[u8; 32], timeframe: Timeframe, bars: &[OhlcvBar], skipped: u64) {
     if bars.is_empty() {
         return;
     }
     let Some(store) = cache_store() else {
         return;
     };
-    let Some(bytes) = bar_archive::encode(bars) else {
+    let Some(bytes) = bar_archive::encode(bars, skipped) else {
         return; // a mantissa wider than the column entry: not representable
     };
     let Some(path) = series_path(&store, digest, timeframe) else {
@@ -378,10 +379,13 @@ mod tests {
             crate::Quantity::from_f64(1.0).expect("a finite quantity"),
         )];
         let bars = crate::bar::aggregate_slice(&ticks, timeframe).unwrap();
-        let blob = bar_archive::encode(&bars).expect("cacheable bars");
+        let blob = bar_archive::encode(&bars, 0).expect("cacheable bars");
         store.write(&path, &blob).unwrap();
 
-        assert_eq!(bar_archive::decode(&Store::map(&path).unwrap()), Some(bars));
+        assert_eq!(
+            bar_archive::decode(&Store::map(&path).unwrap()),
+            Some((bars, 0))
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

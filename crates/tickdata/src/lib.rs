@@ -55,7 +55,7 @@ mod store;
 #[doc(inline)]
 pub use bar::{BAR_SCALE_DP, BarError, OhlcvBar, aggregate, aggregate_bars, aggregate_slice};
 #[doc(inline)]
-pub use bars::{LoadError, bars_extent, load_bars, load_bars_uncached};
+pub use bars::{BarSeries, LoadError, bars_extent, load_bars, load_bars_uncached};
 #[doc(inline)]
 pub use cache::cache_enabled;
 #[doc(inline)]

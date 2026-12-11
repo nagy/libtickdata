@@ -1,8 +1,9 @@
 //! Loading a bar series: cache first, then the chain rung, then the ticks.
 //!
 //! The cache is transparent: a hit returns exactly the bars aggregation would
-//! produce, and every failure on the cache side is a miss.  A write happens on
-//! the way past, so the next process does not aggregate at all.
+//! produce — including the count of input rows the read skipped — and every
+//! failure on the cache side is a miss.  A write happens on the way past, so the
+//! next process does not aggregate at all.
 //!
 //! [`load_bars`] aggregates **chained**: it builds each timeframe from the largest
 //! standard rung that tiles it exactly (see [`chain_sub_timeframe`]), then
@@ -17,6 +18,58 @@ use crate::{
     tick::Timestamp,
     timeframe::{Timeframe, chain_sub_timeframe},
 };
+
+/// A loaded series, and what reading it could not use.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BarSeries {
+    /// The bars, in time order.
+    pub bars: Vec<OhlcvBar>,
+    /// Input rows the source skipped as malformed.
+    pub skipped: u64,
+}
+
+impl BarSeries {
+    /// How many bars the series holds.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.bars.len()
+    }
+
+    /// Whether the series holds no bar.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.bars.is_empty()
+    }
+
+    /// The bars, in time order.
+    pub fn iter(&self) -> std::slice::Iter<'_, OhlcvBar> {
+        self.bars.iter()
+    }
+
+    /// The bars, giving up the count.
+    #[must_use]
+    pub fn into_bars(self) -> Vec<OhlcvBar> {
+        self.bars
+    }
+}
+
+impl<'a> IntoIterator for &'a BarSeries {
+    type Item = &'a OhlcvBar;
+    type IntoIter = std::slice::Iter<'a, OhlcvBar>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.bars.iter()
+    }
+}
+
+impl IntoIterator for BarSeries {
+    type Item = OhlcvBar;
+    type IntoIter = std::vec::IntoIter<OhlcvBar>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.bars.into_iter()
+    }
+}
 
 /// A bar series could not be loaded.
 #[derive(Debug, derive_more::Display, derive_more::Error, derive_more::From)]
@@ -38,8 +91,9 @@ impl From<SourceError> for LoadError {
 
 /// Load the bars of one configured source at `timeframe`.
 ///
-/// A cache hit returns the stored series.  On a miss the series is aggregated
-/// (from a smaller cached rung when one tiles the timeframe) and written back.
+/// A cache hit returns the stored series and the count of skipped rows it was
+/// written with.  On a miss the series is aggregated (from a smaller cached rung
+/// when one tiles the timeframe) and written back.
 ///
 /// # Errors
 ///
@@ -53,8 +107,12 @@ impl From<SourceError> for LoadError {
 /// use tickdata::{Config, Timeframe, load_bars};
 ///
 /// let config = Config::load()?;
-/// let bars = load_bars(&config, "demo", Timeframe::Minutes(1))?;
-/// println!("{} bars", bars.len());
+/// let series = load_bars(&config, "demo", Timeframe::Minutes(1))?;
+/// println!(
+///     "{} bars, {} rows skipped",
+///     series.bars.len(),
+///     series.skipped
+/// );
 /// # Ok(())
 /// # }
 /// ```
@@ -62,7 +120,7 @@ pub fn load_bars(
     config: &Config,
     name: &str,
     timeframe: Timeframe,
-) -> Result<Vec<OhlcvBar>, LoadError> {
+) -> Result<BarSeries, LoadError> {
     let source = config
         .sources
         .get(name)
@@ -97,9 +155,13 @@ pub fn load_bars_uncached(
     config: &Config,
     name: &str,
     timeframe: Timeframe,
-) -> Result<Vec<OhlcvBar>, LoadError> {
+) -> Result<BarSeries, LoadError> {
     let mut source = config.build_source(name)?;
-    Ok(aggregate(&mut source, timeframe)?)
+    let bars = aggregate(&mut source, timeframe)?;
+    Ok(BarSeries {
+        bars,
+        skipped: source.skipped(),
+    })
 }
 
 /// The edges of the cached series: the first bar's open and the last bar's close.
@@ -130,24 +192,28 @@ fn load_bars_inner(
     name: &str,
     timeframe: Timeframe,
     digest: &[u8; 32],
-) -> Result<Vec<OhlcvBar>, LoadError> {
-    if let Some(bars) = cache::try_load(digest, timeframe) {
-        return Ok(bars);
+) -> Result<BarSeries, LoadError> {
+    if let Some((bars, skipped)) = cache::try_load(digest, timeframe) {
+        return Ok(BarSeries { bars, skipped });
     }
     // A rung only pays when its own entry may hit; with no store it is a second
     // pass over bars nobody will keep.
     if cache::cache_store().is_some()
         && let Some(sub) = chain_sub_timeframe(timeframe)
     {
-        let sub_bars = load_bars_inner(config, name, sub, digest)?;
-        let bars = aggregate_bars(sub_bars, timeframe)?;
-        cache::store_cached(digest, timeframe, &bars);
-        return Ok(bars);
+        let chained = load_bars_inner(config, name, sub, digest)?;
+        let bars = aggregate_bars(chained.bars, timeframe)?;
+        cache::store_cached(digest, timeframe, &bars, chained.skipped);
+        return Ok(BarSeries {
+            bars,
+            skipped: chained.skipped,
+        });
     }
     let mut source = config.build_source(name)?;
     let bars = aggregate(&mut source, timeframe)?;
-    cache::store_cached(digest, timeframe, &bars);
-    Ok(bars)
+    let skipped = source.skipped();
+    cache::store_cached(digest, timeframe, &bars, skipped);
+    Ok(BarSeries { bars, skipped })
 }
 
 #[cfg(test)]
@@ -181,7 +247,8 @@ mod tests {
         let mut source = config.build_source("demo").unwrap();
         let ticks = aggregate(&mut source, Timeframe::Minutes(1)).unwrap();
         let bars = load_bars_uncached(&config, "demo", Timeframe::Minutes(1)).unwrap();
-        assert_eq!(bars, ticks);
+        assert_eq!(bars.bars, ticks);
+        assert_eq!(bars.skipped, 0);
     }
 
     #[test]
@@ -190,13 +257,14 @@ mod tests {
         let direct = load_bars_uncached(&config, "demo", Timeframe::Minutes(5)).unwrap();
         let chained = load_bars(&config, "demo", Timeframe::Minutes(5)).unwrap();
         assert_eq!(chained, direct);
-        assert_ne!(direct.len(), 0);
+        assert_ne!(direct.bars.len(), 0);
     }
 
     #[test]
     fn the_extent_is_the_first_open_and_the_last_close() {
         let config = config();
-        let bars = load_bars(&config, "demo", Timeframe::Minutes(1)).unwrap();
+        let series = load_bars(&config, "demo", Timeframe::Minutes(1)).unwrap();
+        let bars = &series.bars;
         assert_eq!(
             bars_extent(&config, "demo", Timeframe::Minutes(1)),
             Some((bars[0].ts_open, bars[bars.len() - 1].ts_close))
