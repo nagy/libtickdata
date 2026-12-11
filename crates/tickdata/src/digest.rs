@@ -65,10 +65,11 @@ fn digest_with(files: &[PathBuf], store: Option<&Path>) -> Option<[u8; 32]> {
         return Some(digest);
     }
 
+    // The lock wraps the store file, never the hash: the hash runs on the rayon
+    // pool, and a worker that parks on a lock another worker's job needs is the
+    // deadlock this crate's aggregation would inherit.  Two threads may hash the
+    // same files here; the last one to write keeps the same answer.
     let key = paths_key(files);
-    let _guard = STORE
-        .lock()
-        .expect("the digest store lock is never poisoned");
     if let Some(digest) = store_get(store, &key, &stamps) {
         memo_put(files, &stamps, digest);
         return Some(digest);
@@ -144,9 +145,17 @@ fn store_path() -> Option<PathBuf> {
 
 /// The stored digest, when one is filed under `key` and its stamps still match.
 fn store_get(store: Option<&Path>, key: &str, stamps: &[Fingerprint]) -> Option<[u8; 32]> {
+    let guard = STORE
+        .lock()
+        .expect("the digest store lock is never poisoned");
     let entries = read_store(store?);
-    let entry = entries.entries.get(key)?;
-    (entry.stamps == stamps).then_some(entry.digest)
+    let found = entries
+        .entries
+        .get(key)
+        .filter(|entry| entry.stamps == stamps)
+        .map(|entry| entry.digest);
+    drop(guard);
+    found
 }
 
 /// File a digest under `key`, dropping the oldest entry when the store is full.
@@ -154,6 +163,9 @@ fn store_put(store: Option<&Path>, key: &str, stamps: &[Fingerprint], digest: [u
     let Some(store) = store else {
         return;
     };
+    let guard = STORE
+        .lock()
+        .expect("the digest store lock is never poisoned");
     let mut entries = read_store(store);
     let counter = entries.next;
     entries.next = counter.saturating_add(1);
@@ -177,6 +189,7 @@ fn store_put(store: Option<&Path>, key: &str, stamps: &[Fingerprint], digest: [u
         entries.entries.remove(&oldest);
     }
     write_store(store, &entries);
+    drop(guard);
 }
 
 /// The store's entries, with the counter the next one gets.
@@ -353,6 +366,33 @@ mod tests {
         assert_eq!(store_get(Some(&store), &key, &stale), None);
         let stamps = fingerprint::of_paths(&[file]);
         assert_eq!(store_get(Some(&store), &key, &stamps), Some(digest));
+    }
+
+    /// Eight threads read one file set at once, all inside a two-thread pool.
+    /// The store lock must not be held across the hash: a worker parked on it
+    /// leaves the hash with no thread to run on, and this test stops answering.
+    #[test]
+    fn concurrent_reads_agree() {
+        let scratch = Scratch::new("threads");
+        let file = scratch.write("a.csv", "price\n100\n");
+        let store = scratch.0.join("digests");
+        let pool = std::sync::Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("a built pool"),
+        );
+        let digests: Vec<_> = (0..8)
+            .map(|_| {
+                let file = file.clone();
+                let store = store.clone();
+                let pool = std::sync::Arc::clone(&pool);
+                std::thread::spawn(move || pool.install(|| digest_with(&[file], Some(&store))))
+            })
+            .map(|handle| handle.join().expect("a finished thread"))
+            .collect();
+        assert!(digests.iter().all(|digest| *digest == digests[0]));
+        assert!(digests[0].is_some());
     }
 
     #[test]

@@ -235,6 +235,59 @@ mod tests {
         .expect("a valid config")
     }
 
+    /// Eight threads aggregate one source at once, each inside the same rayon
+    /// pool the aggregator itself uses.  They must all finish and all agree —
+    /// no thread may wait on a lock whose holder needs the pool.
+    #[test]
+    fn concurrent_loads_agree() {
+        use std::fmt::Write as _;
+
+        let mut csv = String::from("timestamp,price,symbol\n");
+        for minute in 0..120 {
+            writeln!(
+                csv,
+                "2024-01-01T{:02}:{:02}:00Z,{},ES",
+                minute / 60,
+                minute % 60,
+                100 + minute
+            )
+            .expect("writing to a String never fails");
+        }
+        let dir =
+            std::env::temp_dir().join(format!("tickdata-bars-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a creatable scratch directory");
+        let path = dir.join("ticks.csv");
+        std::fs::write(&path, csv).expect("a written file");
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
+            path.display()
+        ))
+        .expect("a valid config");
+
+        let pool = std::sync::Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .expect("a built pool"),
+        );
+        let series: Vec<_> = (0..8)
+            .map(|_| {
+                let config = config.clone();
+                let pool = std::sync::Arc::clone(&pool);
+                std::thread::spawn(move || {
+                    pool.install(|| {
+                        load_bars_uncached(&config, "ticks", Timeframe::Minutes(1))
+                            .expect("a loadable source")
+                    })
+                })
+            })
+            .map(|handle| handle.join().expect("a finished thread"))
+            .collect();
+        assert!(series.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(series[0].bars.len(), 120);
+        std::fs::remove_dir_all(&dir).expect("a removable scratch directory");
+    }
+
     #[test]
     fn an_unknown_source_is_named() {
         let error = load_bars(&config(), "nope", Timeframe::Minutes(1)).unwrap_err();
