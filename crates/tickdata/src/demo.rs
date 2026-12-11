@@ -15,7 +15,7 @@
 
 use jiff::Timestamp;
 
-use crate::{Price, Size, SourceError, Symbol, Tick, TickSource, config::SourceConfig};
+use crate::{Price, Quantity, SourceError, Symbol, Tick, TickSource, config::SourceConfig};
 
 /// Kind name used in a `kind = "..."` config entry.
 pub const KIND: &str = "demo";
@@ -39,7 +39,7 @@ pub struct DemoSource {
     interval_ms: i64,
     price: Price,
     step: f64,
-    size: Size,
+    size: Quantity,
     remaining: usize,
     emitted: usize,
 }
@@ -68,11 +68,13 @@ impl DemoSource {
             ));
         }
         let step = finite(option_f64(config, "step", 0.25)?, "step")?;
-        let price = Price::new(finite(
+        let price = Price::from_f64(finite(
             option_f64(config, "start_price", 100.0)?,
             "start_price",
-        )?);
-        let size = Size::new(finite(option_f64(config, "size", 1.0)?, "size")?);
+        )?)
+        .ok_or_else(|| SourceError::invalid_option("start_price", "expected a finite number"))?;
+        let size = Quantity::from_f64(finite(option_f64(config, "size", 1.0)?, "size")?)
+            .ok_or_else(|| SourceError::invalid_option("size", "expected a finite number"))?;
         let start_ms = match option_str(config, "start")? {
             None => 1_704_067_200_000,
             Some(text) => text
@@ -136,7 +138,9 @@ impl DemoSource {
         let tick = Tick::new(self.symbol.clone(), timestamp, self.price, self.size);
         self.remaining -= 1;
         self.emitted += 1;
-        self.price = Price::new(self.price.as_f64() + self.step);
+        self.price = Price::from_f64(self.price.as_f64() + self.step).ok_or_else(|| {
+            SourceError::invalid_option("count", "price leaves the decimal range")
+        })?;
         Ok(Some(tick))
     }
 }

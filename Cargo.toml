@@ -33,10 +33,9 @@ jiff = { version = "1", features = ["serde"] }
 derive_more = { version = "2", features = ["display", "error", "from"] }
 tracing = "0.1"
 
-# Bars: the OHLCV types and the tick->bar aggregator live here, behind no
-# domain feature; the crate's own indicators are not needed.
-fin-primitives = { version = "4.0.1", default-features = false }
-rust_decimal = "1"
+# Bars: the OHLCV payload is a decimal, and the cache stores the decimal's own
+# mantissa, so the values survive the round trip exactly.
+rust_decimal = { version = "1", features = ["serde"] }
 # The cache payload: a validated archive mapped rather than decoded, so a
 # windowed read touches pages instead of allocating bars.
 rkyv = { version = "0.8", features = ["std", "bytecheck"] }

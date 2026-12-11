@@ -28,15 +28,16 @@
 
 use std::{path::PathBuf, sync::Once};
 
-use fin_primitives::ohlcv::{OhlcvBar, Timeframe};
 use sha2::{Digest, Sha256};
 use tracing::{error, warn};
 
 use crate::{
+    bar::OhlcvBar,
     bar_archive,
     config::SourceConfig,
     program_id::program_id,
     store::{Store, StoreError},
+    timeframe::Timeframe,
 };
 
 /// The cache domain discriminator for bar-series keys.
@@ -127,7 +128,7 @@ fn series_name(nanos: i64) -> String {
 
 /// The store path of one series, or `None` when the timeframe has no duration.
 fn series_path(store: &Store, digest: &[u8; 32], timeframe: Timeframe) -> Option<PathBuf> {
-    let nanos = timeframe.to_nanos().ok()?;
+    let nanos = timeframe.to_nanos()?;
     Some(store.path(&key(digest, nanos), &series_name(nanos)))
 }
 
@@ -305,8 +306,8 @@ mod tests {
         let ticks = [crate::Tick::new(
             crate::Symbol::new("TEST"),
             crate::Timestamp::from_second(0).unwrap(),
-            crate::Price::new(100.0),
-            crate::Size::new(1.0),
+            crate::Price::from_f64(100.0).expect("a finite price"),
+            crate::Quantity::from_f64(1.0).expect("a finite quantity"),
         )];
         let bars = crate::bar::aggregate_slice(&ticks, timeframe).unwrap();
         let blob = bar_archive::encode(&bars).expect("cacheable bars");

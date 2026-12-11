@@ -41,16 +41,14 @@ pub mod demo;
 pub mod program_id;
 pub mod source;
 pub mod tick;
+pub mod timeframe;
 
 mod bar_archive;
 mod cache;
 mod store;
 
 #[doc(inline)]
-pub use bar::{
-    BAR_SCALE_DP, BarError, TICK_SCALE_DP, aggregate, aggregate_bars, aggregate_slice,
-    chain_sub_timeframe, parse_timeframe, timeframe_label,
-};
+pub use bar::{BAR_SCALE_DP, BarError, OhlcvBar, aggregate, aggregate_bars, aggregate_slice};
 #[doc(inline)]
 pub use bars::{LoadError, bars_extent, load_bars, load_bars_uncached};
 #[doc(inline)]
@@ -58,11 +56,13 @@ pub use cache::cache_enabled;
 #[doc(inline)]
 pub use config::{Config, ConfigError, SourceConfig};
 #[doc(inline)]
-pub use fin_primitives::ohlcv::{OhlcvBar, Timeframe};
+pub use rust_decimal::Decimal;
 #[doc(inline)]
 pub use source::{SourceError, TickSource};
 #[doc(inline)]
-pub use tick::{Price, Size, Symbol, Tick, Timestamp};
+pub use tick::{Price, Quantity, Side, Symbol, TICK_SCALE_DP, Tick, Timestamp};
+#[doc(inline)]
+pub use timeframe::{Timeframe, chain_sub_timeframe, parse_timeframe, timeframe_label};
 
 /// Source kinds this crate can build.
 pub const SOURCE_KINDS: &[&str] = &[demo::KIND];

@@ -89,8 +89,8 @@ impl From<&OhlcvBar> for PyBar {
     fn from(bar: &OhlcvBar) -> Self {
         Self {
             symbol: bar.symbol.as_str().to_owned(),
-            open_time: rfc3339(bar.ts_open.nanos()),
-            close_time: rfc3339(bar.ts_close.nanos()),
+            open_time: bar.ts_open.to_string(),
+            close_time: bar.ts_close.to_string(),
             open: bar.open.value().normalize().to_string(),
             high: bar.high.value().normalize().to_string(),
             low: bar.low.value().normalize().to_string(),
@@ -145,12 +145,6 @@ fn bars(source: Option<String>, timeframe: &str, config: Option<String>) -> PyRe
     })?;
     let bars = load_bars(&config, &name, timeframe).map_err(runtime)?;
     Ok(bars.iter().map(PyBar::from).collect())
-}
-
-/// An instant in nanoseconds as an RFC 3339 string.
-fn rfc3339(nanos: i64) -> String {
-    ::tickdata::Timestamp::from_nanosecond(i128::from(nanos))
-        .map_or_else(|_| nanos.to_string(), |instant| instant.to_string())
 }
 
 /// List the configured tick source names.

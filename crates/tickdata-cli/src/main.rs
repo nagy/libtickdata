@@ -283,8 +283,8 @@ fn read_bars(
                     out,
                     "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     bar.symbol.as_str(),
-                    rfc3339(bar.ts_open.nanos()),
-                    rfc3339(bar.ts_close.nanos()),
+                    bar.ts_open,
+                    bar.ts_close,
                     bar.open.value().normalize(),
                     bar.high.value().normalize(),
                     bar.low.value().normalize(),
@@ -304,8 +304,8 @@ fn read_bars(
                     out,
                     "{name},{},{},{},{},{},{},{},{},{}",
                     bar.symbol.as_str(),
-                    rfc3339(bar.ts_open.nanos()),
-                    rfc3339(bar.ts_close.nanos()),
+                    bar.ts_open,
+                    bar.ts_close,
                     bar.open.value().normalize(),
                     bar.high.value().normalize(),
                     bar.low.value().normalize(),
@@ -322,11 +322,6 @@ fn read_bars(
 
 /// An instant in nanoseconds as an RFC 3339 string, or the raw number when the
 /// instant is outside the calendar's range.
-fn rfc3339(nanos: i64) -> String {
-    tickdata::Timestamp::from_nanosecond(i128::from(nanos))
-        .map_or_else(|_| nanos.to_string(), |instant| instant.to_string())
-}
-
 fn print_config(config: &Config, json: bool) -> Result<(), CliError> {
     if let Some(path) = &config.path {
         tracing::info!(path = %path.display(), "config file");
@@ -401,8 +396,8 @@ impl<'a> BarOutput<'a> {
         Self {
             source,
             symbol: bar.symbol.as_str(),
-            open_time: rfc3339(bar.ts_open.nanos()),
-            close_time: rfc3339(bar.ts_close.nanos()),
+            open_time: bar.ts_open.to_string(),
+            close_time: bar.ts_close.to_string(),
             open: bar.open.value().normalize().to_string(),
             high: bar.high.value().normalize().to_string(),
             low: bar.low.value().normalize().to_string(),
@@ -438,7 +433,7 @@ struct TickOutput<'a> {
 }
 
 impl<'a> TickOutput<'a> {
-    const fn new(source: &'a str, tick: &'a Tick) -> Self {
+    fn new(source: &'a str, tick: &'a Tick) -> Self {
         Self {
             source,
             symbol: tick.symbol.as_str(),

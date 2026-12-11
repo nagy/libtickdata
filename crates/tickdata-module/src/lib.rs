@@ -172,9 +172,9 @@ fn bar_plist<'e>(env: &'e Env, source: &str, bar: &OhlcvBar) -> Result<Value<'e>
         env.intern(":symbol")?,
         bar.symbol.as_str().into_lisp(env)?,
         env.intern(":open-time")?,
-        rfc3339(bar.ts_open.nanos()).into_lisp(env)?,
+        bar.ts_open.to_string().into_lisp(env)?,
         env.intern(":close-time")?,
-        rfc3339(bar.ts_close.nanos()).into_lisp(env)?,
+        bar.ts_close.to_string().into_lisp(env)?,
         env.intern(":open")?,
         bar.open.value().normalize().to_string().into_lisp(env)?,
         env.intern(":high")?,
@@ -189,12 +189,6 @@ fn bar_plist<'e>(env: &'e Env, source: &str, bar: &OhlcvBar) -> Result<Value<'e>
         bar.tick_count.into_lisp(env)?,
     ];
     env.list(&values)
-}
-
-/// An instant in nanoseconds as an RFC 3339 string.
-fn rfc3339(nanos: i64) -> String {
-    tickdata::Timestamp::from_nanosecond(i128::from(nanos))
-        .map_or_else(|_| nanos.to_string(), |instant| instant.to_string())
 }
 
 fn tick_plist<'e>(env: &'e Env, source: &str, tick: &Tick) -> Result<Value<'e>> {

@@ -29,14 +29,15 @@
 //! every archive's bytes.  `the_archive_layout_is_pinned` is what notices.  A
 //! payload that fails validation is a cache miss, never an error.
 
-use fin_primitives::{
-    ohlcv::OhlcvBar,
-    types::{NanoTimestamp, Price, Quantity, Symbol},
-};
 use rayon::prelude::*;
 use rkyv::{Archive, Deserialize, Serialize};
 use rust_decimal::Decimal;
 use tracing::warn;
+
+use crate::{
+    bar::OhlcvBar,
+    tick::{Price, Quantity, Symbol, Timestamp},
+};
 
 /// The first field of every archive this module writes, version-tagged.
 ///
@@ -149,8 +150,14 @@ impl BarChunk {
             lows: mantissas(bars.iter().map(|b| b.low.value()), price_scale)?,
             closes: mantissas(bars.iter().map(|b| b.close.value()), price_scale)?,
             volumes: mantissas(bars.iter().map(|b| b.volume.value()), volume_scale)?,
-            ts_opens: bars.iter().map(|b| b.ts_open.nanos()).collect(),
-            ts_closes: bars.iter().map(|b| b.ts_close.nanos()).collect(),
+            ts_opens: bars
+                .iter()
+                .map(|b| i64::try_from(b.ts_open.as_nanosecond()).ok())
+                .collect::<Option<Vec<_>>>()?,
+            ts_closes: bars
+                .iter()
+                .map(|b| i64::try_from(b.ts_close.as_nanosecond()).ok())
+                .collect::<Option<Vec<_>>>()?,
             tick_counts: bars.iter().map(|b| b.tick_count).collect(),
         })
     }
@@ -278,7 +285,7 @@ fn decode_chunk(chunk: &ArchivedBarChunk) -> Option<Vec<OhlcvBar>> {
         warn!("ignoring a bar cache chunk whose columns disagree at {len} bars");
         return None;
     }
-    let symbol = Symbol::new(chunk.symbol.as_str()).ok()?;
+    let symbol = Symbol::new(chunk.symbol.as_str());
     let price_scale = chunk.price_scale.to_native();
     let volume_scale = chunk.volume_scale.to_native();
     let mut bars = Vec::with_capacity(len);
@@ -286,7 +293,7 @@ fn decode_chunk(chunk: &ArchivedBarChunk) -> Option<Vec<OhlcvBar>> {
         let price = |mantissa: i64| -> Option<Price> {
             Decimal::try_from_i128_with_scale(i128::from(mantissa), price_scale)
                 .ok()
-                .and_then(|decimal| Price::new(decimal).ok())
+                .map(Price::new)
         };
         let volume = chunk.volumes[i].to_native();
         bars.push(OhlcvBar {
@@ -303,11 +310,11 @@ fn decode_chunk(chunk: &ArchivedBarChunk) -> Option<Vec<OhlcvBar>> {
                     let decimal =
                         Decimal::try_from_i128_with_scale(i128::from(mantissa), volume_scale)
                             .ok()?;
-                    Quantity::new(decimal).ok()?
+                    Quantity::new(decimal)
                 }
             },
-            ts_open: NanoTimestamp::new(chunk.ts_opens[i].to_native()),
-            ts_close: NanoTimestamp::new(chunk.ts_closes[i].to_native()),
+            ts_open: instant(chunk.ts_opens[i].to_native())?,
+            ts_close: instant(chunk.ts_closes[i].to_native())?,
             tick_count: chunk.tick_counts[i].to_native(),
         });
     }
@@ -316,6 +323,10 @@ fn decode_chunk(chunk: &ArchivedBarChunk) -> Option<Vec<OhlcvBar>> {
 
 /// The widest scale among `values`, so every value is representable at it by
 /// rescaling up — which never rounds.
+fn instant(nanos: i64) -> Option<Timestamp> {
+    Timestamp::from_nanosecond(i128::from(nanos)).ok()
+}
+
 fn max_scale(values: impl IntoIterator<Item = Decimal>) -> Option<u32> {
     values.into_iter().map(|value| value.scale()).max()
 }
@@ -334,7 +345,6 @@ fn mantissas(values: impl IntoIterator<Item = Decimal>, scale: u32) -> Option<Ve
 
 #[cfg(test)]
 mod tests {
-    use fin_primitives::types::Price;
     use rust_decimal::Decimal;
     use sha2::{Digest as _, Sha256};
 
@@ -348,14 +358,14 @@ mod tests {
             .map(|i| {
                 let ts = start_ns + i64::try_from(i).unwrap() * MIN_NS;
                 OhlcvBar {
-                    symbol: Symbol::new("TEST").unwrap(),
+                    symbol: Symbol::new("TEST"),
                     open: price(10_000),
                     high: price(10_100),
                     low: price(9_900),
                     close: price(10_050),
                     volume: Quantity::zero(),
-                    ts_open: NanoTimestamp::new(ts),
-                    ts_close: NanoTimestamp::new(ts + MIN_NS),
+                    ts_open: instant(ts).expect("a representable instant"),
+                    ts_close: instant(ts + MIN_NS).expect("a representable instant"),
                     tick_count: 3,
                 }
             })
@@ -363,7 +373,7 @@ mod tests {
     }
 
     fn price(mantissa: i128) -> Price {
-        Price::new(Decimal::from_i128_with_scale(mantissa, 2)).unwrap()
+        Price::new(Decimal::from_i128_with_scale(mantissa, 2))
     }
 
     #[test]
@@ -382,7 +392,7 @@ mod tests {
         // A gap-fill bar carries `Quantity::zero()`; a bar with volume carries
         // the decimal it was written with.
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
-        bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(15_000, 3)).unwrap();
+        bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(15_000, 3));
         let blob = encode(&bars).expect("cacheable bars");
         let decoded = decode(&blob).expect("an archive");
         assert_eq!(decoded[0].volume, Quantity::zero());
@@ -395,7 +405,7 @@ mod tests {
         // A quote with eight decimals is ordinary crypto data; the column takes
         // the widest scale and rescales the rest up, which never rounds.
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
-        bars[1].close = Price::new(Decimal::from_i128_with_scale(10_055_500, 8)).unwrap();
+        bars[1].close = Price::new(Decimal::from_i128_with_scale(10_055_500, 8));
         let blob = encode(&bars).expect("cacheable bars");
         assert_eq!(decode(&blob).expect("an archive"), bars);
     }
@@ -403,8 +413,8 @@ mod tests {
     #[test]
     fn mixed_volume_scales_round_trip_exactly() {
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
-        bars[0].volume = Quantity::new(Decimal::from_i128_with_scale(37, 1)).unwrap();
-        bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(123_456_789, 8)).unwrap();
+        bars[0].volume = Quantity::new(Decimal::from_i128_with_scale(37, 1));
+        bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(123_456_789, 8));
         let blob = encode(&bars).expect("cacheable bars");
         assert_eq!(decode(&blob).expect("an archive"), bars);
         // A gap-fill series has no scale to take and every mantissa is zero.
@@ -419,8 +429,7 @@ mod tests {
         // A column entry is an `i64`; a value too wide for it is the one case
         // the entry refuses, and the caller then runs uncached.
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
-        bars[0].open = Price::new(Decimal::from_i128_with_scale(i128::from(i64::MAX) + 1, 0))
-            .expect("a positive decimal");
+        bars[0].open = Price::new(Decimal::from_i128_with_scale(i128::from(i64::MAX) + 1, 0));
         assert!(encode(&bars).is_none());
     }
 
@@ -460,7 +469,10 @@ mod tests {
         );
         assert_eq!(
             extent(misaligned),
-            Some((bars[0].ts_open.nanos(), bars[3].ts_close.nanos()))
+            Some((
+                i64::try_from(bars[0].ts_open.as_nanosecond()).unwrap(),
+                i64::try_from(bars[3].ts_close.as_nanosecond()).unwrap()
+            ))
         );
     }
 
@@ -502,7 +514,10 @@ mod tests {
         let last = bars.last().unwrap();
         assert_eq!(
             extent(&blob),
-            Some((first.ts_open.nanos(), last.ts_close.nanos()))
+            Some((
+                i64::try_from(first.ts_open.as_nanosecond()).unwrap(),
+                i64::try_from(last.ts_close.as_nanosecond()).unwrap()
+            ))
         );
     }
 }

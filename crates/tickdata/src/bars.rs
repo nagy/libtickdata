@@ -9,13 +9,13 @@
 //! aggregates that result up.  The output matches a direct tick aggregation, and
 //! one cold load pre-warms the whole divisibility chain in the cache.
 
-use fin_primitives::ohlcv::{OhlcvBar, Timeframe};
-
 use crate::{
-    bar::{aggregate, aggregate_bars, chain_sub_timeframe},
+    bar::{OhlcvBar, aggregate, aggregate_bars},
     cache,
     config::{Config, ConfigError},
     source::SourceError,
+    tick::Timestamp,
+    timeframe::{Timeframe, chain_sub_timeframe},
 };
 
 /// A bar series could not be loaded.
@@ -50,8 +50,7 @@ impl From<SourceError> for LoadError {
 ///
 /// ```no_run
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use fin_primitives::ohlcv::Timeframe;
-/// use tickdata::{Config, load_bars};
+/// use tickdata::{Config, Timeframe, load_bars};
 ///
 /// let config = Config::load()?;
 /// let bars = load_bars(&config, "demo", Timeframe::Minutes(1))?;
@@ -92,16 +91,25 @@ pub fn load_bars_uncached(
     Ok(aggregate(&mut source, timeframe)?)
 }
 
-/// The edges of the cached series: the first bar's open and the last bar's close,
-/// in nanoseconds since the Unix epoch.
+/// The edges of the cached series: the first bar's open and the last bar's close.
 ///
 /// Reads the cache only.  `None` on a miss, an unknown source, or a store that is
-/// not there — the caller then loads the bars to learn the same two numbers.
+/// not there — the caller then loads the bars to learn the same two instants.
 #[must_use]
-pub fn bars_extent(config: &Config, name: &str, timeframe: Timeframe) -> Option<(i64, i64)> {
+pub fn bars_extent(
+    config: &Config,
+    name: &str,
+    timeframe: Timeframe,
+) -> Option<(Timestamp, Timestamp)> {
     let source = config.sources.get(name)?;
     let digest = cache::source_digest(name, source);
-    cache::try_load_extent(&digest, timeframe)
+    let (open, close) = cache::try_load_extent(&digest, timeframe)?;
+    Some((instant(open)?, instant(close)?))
+}
+
+/// A nanosecond count as an instant.
+fn instant(nanos: i64) -> Option<Timestamp> {
+    Timestamp::from_nanosecond(i128::from(nanos)).ok()
 }
 
 /// [`load_bars`] with the digest already computed, so one cold load hashes the
@@ -180,10 +188,7 @@ mod tests {
         let bars = load_bars(&config, "demo", Timeframe::Minutes(1)).unwrap();
         assert_eq!(
             bars_extent(&config, "demo", Timeframe::Minutes(1)),
-            Some((
-                bars.first().unwrap().ts_open.nanos(),
-                bars.last().unwrap().ts_close.nanos()
-            ))
+            Some((bars[0].ts_open, bars[bars.len() - 1].ts_close))
         );
     }
 }
