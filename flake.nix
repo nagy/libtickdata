@@ -190,12 +190,12 @@
           # Both parts define `packages.default`: crane defaults to the primary
           # member, the Emacs part to the package. Name the CLI, so a bare
           # `nix build` matches `apps.default`.
-          packages.default = lib.mkForce config.packages.tickdata-cli;
+          packages.default = config.packages.tickdata-cli;
 
           # Both parts define `devShells.default`. The Rust shell is the one
           # that also carries the treefmt wrapper, so it wins; the Emacs shell
           # stays reachable as `nix develop .#emacs`.
-          devShells.default = lib.mkForce config.devShells.rust;
+          devShells.default = config.devShells.rust;
 
           nagy.emacs = {
             enable = true;
