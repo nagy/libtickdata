@@ -9,7 +9,7 @@ The repository ships the same core through these paths:
 
 | Path | Deliverable |
 |---|---|
-| `crates/tickdata` | Rust library: `Tick`, `Config`, `TickSource`, OHLCV bars |
+| `crates/tickdata` | Rust library: `Tick`, `TickColumns`, `Config`, `TickSource`, OHLCV bars |
 | `crates/tickdata-cli` | `tickdata` command |
 | `crates/tickdata-py` | Python extension module, built as a wheel with maturin |
 | `crates/tickdata-module` | Emacs dynamic module, wrapped by `tickdata.el` |
@@ -56,16 +56,16 @@ symbol = "ES"
 | `timestamp_unit` | unit of a bare integer timestamp: `s`, `ms`, `us`, `ns` (default `ns`) |
 
 Columns are found by name, in either format: `price` and `timestamp` are
-required, `symbol`, `size` and `side` are optional, and a few common spellings
-(`quantity`, `qty`, `time`, `ts`, `ticker`, …) are accepted. A timestamp is RFC
-3339 or a bare integer in `timestamp_unit`; a bare integer defaults to
-nanoseconds, and a value too small for a modern nanosecond epoch logs one
-warning so a millisecond file is not silently placed in 1970. `side` reads `buy`, `sell`, `bid` or `ask`, and writes back as
-`buy` or `sell`.
+required, `symbol` is optional, and a few common spellings (`ticker`, `time`,
+`ts`, `px`, `last`, …) are accepted. A `size` and a `side` column are read and
+dropped: a tick is the instant and the price, and a bar's volume is zero. A
+timestamp is RFC 3339 or a bare integer in `timestamp_unit`; a bare integer
+defaults to nanoseconds, and a value too small for a modern nanosecond epoch
+logs one warning so a millisecond file is not silently placed in 1970.
 
-A price must be positive, a size non-negative, and a symbol non-empty without
-whitespace. A row that breaks one of those rules is skipped and counted, never
-silently turned into a tick.
+A price must be positive and a symbol non-empty without whitespace. A row that
+breaks one of those rules is skipped and counted, never silently turned into a
+tick.
 
 ```csv
 symbol,price,size,side,timestamp
@@ -100,8 +100,8 @@ the lower-cased name, so `TICKDATA_SOURCE_MY_FEED__KIND=demo` creates `my_feed`.
 $ tickdata sources
 demo	demo
 $ tickdata ticks --source demo --limit 2
-{"source":"demo","symbol":"DEMO","timestamp":"2024-01-01T00:00:00Z","price":100.0,"size":1.0}
-{"source":"demo","symbol":"DEMO","timestamp":"2024-01-01T00:00:01Z","price":100.25,"size":1.0}
+{"source":"demo","symbol":"DEMO","timestamp":"2024-01-01T00:00:00Z","price":100.0}
+{"source":"demo","symbol":"DEMO","timestamp":"2024-01-01T00:00:01Z","price":100.25}
 $ tickdata config
 ```
 
@@ -122,8 +122,8 @@ $ tickdata bars --source demo --timeframe 5m
 
 Bars carry decimal prices, so a JSON or CSV row renders them as strings with
 trailing zeros trimmed, which keeps a value exact across a cold and a cached
-run. Ticks are `f64`; a tick value is rounded to eight decimal places on its way
-into a bar.
+run. A bar's volume is zero: a tick carries no traded size. A source that
+computes in `f64` crosses the tick scale once, at eight decimal places.
 
 The `extent` command reads only the cached edges, without decoding the bars:
 
@@ -152,6 +152,20 @@ rkyv archive and validates it without decoding: the payload is columnar in
 bytes on disk. A miss aggregates and writes the entry on the way past. Entries
 are unrooted, so `nix store gc` reclaims them.
 
+A file-backed source has a second entry, one per source and shared by every
+timeframe: the parsed series as two `i64` columns, a timestamp and a price
+mantissa, plus one scale for the whole series. 16 bytes per tick instead of a
+`Tick` per row, and the read is a mapping: the columns *are* the file's bytes,
+so a later timeframe aggregates from page cache instead of parsing and sorting
+the vendor files again. The files still decide the content — the entry is keyed
+by their digest — and a series that was never cached is parsed once, merged by
+`(timestamp, file index)`, and written as that entry.
+
+Inside one process the parsed series is also memoized per file set, so asking
+for two timeframes in a row does not map it twice, and a run with the cache off
+still reuses what it parsed. The memo is validated against the files' stamps,
+so an edited feed replaces its entry.
+
 The store is written through the Nix daemon, so a client that is not in
 `trusted-users` sees one warning and runs uncached. `TICKDATA_DISABLE_CACHE=1`
 turns the cache off, and `--no-cache` aggregates from ticks for one command.
@@ -164,8 +178,8 @@ $ python -c 'import tickdata; print(tickdata.ticks("demo", 1))'
 ```
 
 `tickdata.ticks(source=None, limit=None, config=None)` returns
-`tickdata.Tick` objects with read-only `symbol`, `timestamp` (RFC 3339),
-`price` and `size` attributes. `tickdata.sources(config=None)` lists names.
+`tickdata.Tick` objects with read-only `symbol`, `timestamp` (RFC 3339) and
+`price` attributes. `tickdata.sources(config=None)` lists names.
 `tickdata.bars(source=None, timeframe="1m", config=None)` returns
 `tickdata.Bar` objects whose `open_time` and `close_time` are RFC 3339 strings
 and whose `open`, `high`, `low`, `close` and `volume` are decimal strings.

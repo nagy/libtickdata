@@ -140,7 +140,10 @@ impl Price {
     }
 }
 
-/// A non-negative traded quantity: a tick's size, a bar's volume.
+/// A non-negative quantity: a bar's volume.
+///
+/// A tick carries no traded quantity; the bar's volume is zero because the tick
+/// columns carry no size (see [`crate::tick_column`]).
 #[derive(
     Debug,
     Clone,
@@ -250,73 +253,17 @@ impl From<Quantity> for Decimal {
     }
 }
 
-/// Which side of the book a tick printed on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
-pub enum Side {
-    /// A buy, or the ask side of a quote.
-    #[display("buy")]
-    Buy,
-    /// A sell, or the bid side of a quote.
-    #[display("sell")]
-    Sell,
-}
-
-impl Side {
-    /// The name the side is written by.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Buy => "buy",
-            Self::Sell => "sell",
-        }
-    }
-}
-
-impl std::str::FromStr for Side {
-    type Err = UnknownSide;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "buy" | "b" | "bid" => Ok(Self::Buy),
-            "sell" | "s" | "ask" => Ok(Self::Sell),
-            _ => Err(UnknownSide(text.to_owned())),
-        }
-    }
-}
-
-impl serde::Serialize for Side {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for Side {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
-        text.parse().map_err(serde::de::Error::custom)
-    }
-}
-
-/// A side a source could not read.
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("unknown side {_0:?} (expected `buy`, `sell`, `bid` or `ask`)")]
-pub struct UnknownSide(String);
-
-impl std::error::Error for UnknownSide {}
-
 impl std::error::Error for ValueError {}
 
-/// One market event: instrument, time, price, size, side.
+/// One market event: instrument, time, price.
 ///
 /// `timestamp` is an absolute instant, serialized as an RFC 3339 string in
 /// every binding. The source that produced the tick is not part of the value;
 /// the caller reads it from [`TickSource::name`](crate::TickSource::name).
+///
+/// A tick carries no size and no side: a reader of a price series needs an
+/// ordered `(timestamp, price)` pair, and the bar's volume is zero. A file that
+/// has those columns still reads; the values reach no tick.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Tick {
     /// Instrument.
@@ -325,33 +272,17 @@ pub struct Tick {
     pub timestamp: Timestamp,
     /// Price.
     pub price: Price,
-    /// Traded quantity.
-    pub size: Quantity,
-    /// Which side printed, when the source says.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub side: Option<Side>,
 }
 
 impl Tick {
-    /// Build a tick that names no side.
-    ///
-    /// [`Tick::with_side`] adds one.
+    /// Build a tick.
     #[must_use]
-    pub const fn new(symbol: Symbol, timestamp: Timestamp, price: Price, size: Quantity) -> Self {
+    pub const fn new(symbol: Symbol, timestamp: Timestamp, price: Price) -> Self {
         Self {
             symbol,
             timestamp,
             price,
-            size,
-            side: None,
         }
-    }
-
-    /// Name the side this tick printed on.
-    #[must_use]
-    pub const fn with_side(mut self, side: Side) -> Self {
-        self.side = Some(side);
-        self
     }
 }
 
@@ -391,39 +322,18 @@ mod tests {
     }
 
     #[test]
-    fn a_side_reads_its_short_and_long_spellings() {
-        assert_eq!("buy".parse::<Side>(), Ok(Side::Buy));
-        assert_eq!("B".parse::<Side>(), Ok(Side::Buy));
-        assert_eq!("Bid".parse::<Side>(), Ok(Side::Buy));
-        assert_eq!("sell".parse::<Side>(), Ok(Side::Sell));
-        assert_eq!("ASK".parse::<Side>(), Ok(Side::Sell));
-        assert!("sideways".parse::<Side>().is_err());
-    }
-
-    #[test]
-    fn a_side_parses_every_spelling_but_writes_buy_and_sell() {
-        assert_eq!(
-            serde_json::to_string(&Side::Buy).expect("a serializable side"),
-            "\"buy\""
-        );
-        assert_eq!(
-            serde_json::from_str::<Side>("\"Bid\"").expect("a readable side"),
-            Side::Buy
-        );
-    }
-
-    #[test]
-    fn a_tick_without_a_side_serializes_without_the_key() {
+    fn a_tick_serializes_its_three_fields() {
         let tick = Tick::new(
             Symbol::new("ES").expect("a valid symbol"),
             Timestamp::from_second(0).expect("a second inside the jiff range"),
             Price::new(Decimal::new(100, 0)).expect("a positive price"),
-            Quantity::new(Decimal::new(2, 0)).expect("a non-negative quantity"),
         );
-        let json = serde_json::to_string(&tick).expect("a serializable tick");
-        assert!(!json.contains("side"), "{json}");
-
-        let json = serde_json::to_string(&tick.with_side(Side::Buy)).expect("a serializable tick");
-        assert!(json.contains("\"side\":\"buy\""), "{json}");
+        let json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&tick).expect("a serializable tick"))
+                .expect("readable json");
+        assert_eq!(json["symbol"], "ES");
+        assert_eq!(json["timestamp"], "1970-01-01T00:00:00Z");
+        assert!(json.get("size").is_none(), "{json}");
+        assert!(json.get("side").is_none(), "{json}");
     }
 }

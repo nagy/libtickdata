@@ -110,9 +110,8 @@ the configuration cannot be read."
 
 (defun tickdata-ticks (source &optional limit config)
   "Return ticks from SOURCE as a list of property lists.
-Each property list has the keys `:source', `:symbol', `:timestamp', `:price',
-`:size' and `:side'; the timestamp is an RFC 3339 string, and `:side' is
-\"buy\", \"sell\" or nil when the source names none.
+Each property list has the keys `:source', `:symbol', `:timestamp' and `:price';
+the timestamp is an RFC 3339 string.
 
 LIMIT stops after that many ticks, or returns every remaining tick when nil.
 CONFIG names a TOML file; when nil, `tickdata-config-file' and the automatic

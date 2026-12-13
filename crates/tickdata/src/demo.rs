@@ -11,11 +11,10 @@
 //! | `start` | RFC 3339 string | `2024-01-01T00:00:00Z` | first timestamp |
 //! | `start_price` | number | `100.0` | first price |
 //! | `step` | number | `0.25` | price change per tick |
-//! | `size` | number | `1.0` | constant size |
 
 use jiff::Timestamp;
 
-use crate::{Price, Quantity, SourceError, Symbol, Tick, TickSource, config::SourceConfig, option};
+use crate::{Price, SourceError, Symbol, Tick, TickSource, config::SourceConfig, option};
 
 /// Kind name used in a `kind = "..."` config entry.
 pub const KIND: &str = "demo";
@@ -27,7 +26,6 @@ const KNOWN_OPTIONS: &[&str] = &[
     "start",
     "start_price",
     "step",
-    "size",
 ];
 
 /// Synthetic, deterministic tick stream.
@@ -39,7 +37,6 @@ pub struct DemoSource {
     interval_ms: i64,
     price: Price,
     step: f64,
-    size: Quantity,
     remaining: usize,
     emitted: usize,
 }
@@ -68,9 +65,6 @@ impl DemoSource {
             Price::from_f64(option::number(config, "start_price", 100.0)?).ok_or_else(|| {
                 SourceError::invalid_option("start_price", "expected a finite positive number")
             })?;
-        let size = Quantity::from_f64(option::number(config, "size", 1.0)?).ok_or_else(|| {
-            SourceError::invalid_option("size", "expected a finite non-negative number")
-        })?;
         let ticks_after_first = count.saturating_sub(1);
         #[allow(clippy::cast_precision_loss, reason = "a demo tick count is small")]
         let final_price = step.mul_add(ticks_after_first as f64, price.as_f64());
@@ -96,7 +90,6 @@ impl DemoSource {
             interval_ms,
             price,
             step,
-            size,
             remaining: count,
             emitted: 0,
         })
@@ -141,7 +134,7 @@ impl DemoSource {
             .and_then(|millisecond| Timestamp::from_millisecond(millisecond).ok())
             .ok_or_else(|| SourceError::invalid_option("count", "timestamp range exceeded"))?;
 
-        let tick = Tick::new(self.symbol.clone(), timestamp, self.price, self.size);
+        let tick = Tick::new(self.symbol.clone(), timestamp, self.price);
         self.remaining -= 1;
         self.emitted += 1;
         self.price = Price::from_f64(self.price.as_f64() + self.step)

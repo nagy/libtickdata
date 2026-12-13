@@ -38,11 +38,20 @@ use crate::{
     config::SourceConfig,
     program_id::program_id,
     store::{Store, StoreError},
+    tick_archive::{self, MappedTicks},
+    tick_column::TickColumns,
     timeframe::Timeframe,
 };
 
 /// The cache domain discriminator for bar-series keys.
 const DOMAIN: &str = "ohlcv";
+
+/// The cache domain discriminator for tick-series keys, so one source digest
+/// cannot name both a tick entry and a bar entry.
+const TICKS_DOMAIN: &str = "ticks";
+
+/// The store name of one tick series.
+const TICKS_NAME: &str = "tickdata-ticks";
 
 /// Whether the cache is enabled (`TICKDATA_DISABLE_CACHE` unset).
 #[must_use]
@@ -192,6 +201,70 @@ fn series_path(store: &Store, digest: &[u8; 32], timeframe: Timeframe) -> Option
     Some(store.path(&key(digest, nanos), &series_name(nanos)))
 }
 
+/// The cache key of one tick series: the program id, the tick domain and the
+/// source digest.
+///
+/// The digest already carries the source's name, kind, options and the content
+/// of every file it reads, so an edited feed and an edited definition both name
+/// a different entry.
+fn tick_key(digest: &[u8; 32]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(program_id().as_bytes());
+    hasher.update(TICKS_DOMAIN.as_bytes());
+    hasher.update(digest);
+    hex_digest(&hasher.finalize().into())
+}
+
+/// The store path of one tick series.
+fn tick_path(store: &Store, digest: &[u8; 32]) -> PathBuf {
+    store.path(&tick_key(digest), TICKS_NAME)
+}
+
+/// Map the stored tick series for `digest`, or `None` on any miss.
+///
+/// A miss is not an error and never reaches the caller: no store, no entry, a
+/// blob of another form or a truncated one all answer `None`, and the loader
+/// parses the files instead.  A hit hands out the columns in place.  An entry
+/// that is there but unreadable is dropped where the store is ours to repair, so
+/// a damaged file cannot be a permanent silent miss (the bar path does the same).
+#[must_use]
+pub fn try_load_ticks(digest: &[u8; 32]) -> Option<MappedTicks> {
+    let store = cache_store()?;
+    let path = tick_path(&store, digest);
+    let mapped = tick_archive::MappedTicks::new(Store::map(&path)?);
+    if mapped.is_none() {
+        store.discard(&path);
+        warn!("ignoring unusable tick cache {}", path.display());
+    }
+    mapped
+}
+
+/// Store the tick series `digest` names, answering whether the entry is there
+/// now.
+///
+/// Best-effort like every cache write: the caller already holds the columns, so
+/// a store that refuses the write reports once and the answer stands.  An empty
+/// series is not cached.
+pub fn store_ticks(digest: &[u8; 32], columns: &TickColumns, skipped: u64) -> bool {
+    if columns.is_empty() {
+        return false;
+    }
+    let Some(store) = cache_store() else {
+        return false;
+    };
+    let Some(bytes) = tick_archive::encode(columns, skipped) else {
+        warn_once_unencodable("tick");
+        return false;
+    };
+    match store.write(&tick_path(&store, digest), &bytes) {
+        Ok(()) => true,
+        Err(error) => {
+            warn_once(&error);
+            false
+        }
+    }
+}
+
 /// Load cached bars for `digest` at `timeframe`, if an entry exists.
 ///
 /// Returns `None` on any cache miss, including no store, an entry that fails to
@@ -240,7 +313,8 @@ pub fn store_cached(digest: &[u8; 32], timeframe: Timeframe, bars: &[OhlcvBar], 
         return;
     };
     let Some(bytes) = bar_archive::encode(bars, skipped) else {
-        return; // a mantissa wider than the column entry: not representable
+        warn_once_unencodable("bar");
+        return;
     };
     let Some(path) = series_path(&store, digest, timeframe) else {
         return;
@@ -248,6 +322,28 @@ pub fn store_cached(digest: &[u8; 32], timeframe: Timeframe, bars: &[OhlcvBar], 
     if let Err(error) = store.write(&path, &bytes) {
         warn_once(&error);
     }
+}
+
+/// Report once that a series is too wide to cache.
+///
+/// A mantissa that does not fit the column's `i64` means the series can never
+/// be stored, so every later run aggregates it again.  That is a quiet
+/// performance cliff, and the value that caused it belongs in the message a
+/// user can act on.
+fn warn_once_unencodable(what: &str) {
+    static BAR_WARNED: Once = Once::new();
+    static TICK_WARNED: Once = Once::new();
+    let warned = if what == "bar" {
+        &BAR_WARNED
+    } else {
+        &TICK_WARNED
+    };
+    warned.call_once(|| {
+        warn!(
+            "a {what} series carries a value wider than a 64-bit mantissa, so it is not cached; \
+             every run aggregates it again"
+        );
+    });
 }
 
 /// Report the first cache-write failure of the process.
@@ -258,8 +354,8 @@ fn warn_once(error: &StoreError) {
     static WARNED: Once = Once::new();
     WARNED.call_once(|| {
         error!(
-            "cannot write the bar cache: {error}\nhint: set TICKDATA_DISABLE_CACHE=1 to run \
-             without the cache"
+            "cannot write the cache: {error}\nhint: set TICKDATA_DISABLE_CACHE=1 to run without \
+             the cache"
         );
     });
 }
@@ -389,6 +485,37 @@ mod tests {
     /// A round trip through a scratch store, so the test never touches the
     /// machine's own.
     #[test]
+    fn a_tick_series_round_trips_through_a_scratch_store() {
+        let digest = [7u8; 32];
+        let columns = crate::TickColumns::from_rows(
+            [
+                (1, "100.5".parse().expect("a decimal")),
+                (2, "101".parse().expect("a decimal")),
+            ],
+            Some(crate::Symbol::new("ES").expect("a valid symbol")),
+        )
+        .expect("rows fit");
+
+        assert!(
+            try_load_ticks(&digest).is_none(),
+            "no entry was written yet"
+        );
+        assert!(store_ticks(&digest, &columns, 3));
+        let mapped = try_load_ticks(&digest).expect("the entry just written");
+        assert_eq!(mapped.skipped(), 3);
+        let slice = mapped.slice();
+        assert_eq!(slice.len(), 2);
+        assert_eq!(slice.price(0).expect("a valid price").as_f64(), 100.5);
+        assert_eq!(
+            slice.symbol().map(ToString::to_string).as_deref(),
+            Some("ES")
+        );
+
+        let other = [8u8; 32];
+        assert!(try_load_ticks(&other).is_none(), "one digest, one entry");
+    }
+
+    #[test]
     fn a_series_round_trips_through_a_scratch_store() {
         let dir = std::env::temp_dir().join(format!("tickdata-cache-test-{}", std::process::id()));
         let store = Store::at(&dir);
@@ -399,7 +526,6 @@ mod tests {
             crate::Symbol::new("TEST").expect("a valid symbol"),
             crate::Timestamp::from_second(0).unwrap(),
             crate::Price::from_f64(100.0).expect("a finite price"),
-            crate::Quantity::from_f64(1.0).expect("a finite quantity"),
         )];
         let bars = crate::bar::aggregate_slice(&ticks, timeframe).unwrap();
         let blob = bar_archive::encode(&bars, 0).expect("cacheable bars");

@@ -19,12 +19,12 @@ use rust_decimal::Decimal;
 use tracing::warn;
 
 use super::{
-    FileOptions, Loaded, PRICE_COLUMNS, SIDE_COLUMNS, SIZE_COLUMNS, SYMBOL_COLUMNS,
-    TIMESTAMP_COLUMNS, TimestampUnit,
+    FileOptions, Loaded, PRICE_COLUMNS, RowProblem, SYMBOL_COLUMNS, TIMESTAMP_COLUMNS,
+    TimestampUnit, fold_row_symbol, symbol_mismatch,
 };
 use crate::{
     source::SourceError,
-    tick::{Price, Quantity, Side, Symbol, TICK_SCALE_DP, Tick, Timestamp},
+    tick::{Price, Symbol, TICK_SCALE_DP, Timestamp},
 };
 
 /// Read one Parquet file.
@@ -33,144 +33,124 @@ pub(super) fn load(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, Sou
         .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+
+    // The column names come from the file's own schema, once: a row batch cannot
+    // rename a column, and resolving per batch would read the same header for
+    // every 8 k rows.
+    let schema = builder.schema().clone();
     let reader = builder
         .build()
         .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+    // The alias list drives, so a file holding both `date` and `timestamp` reads
+    // the one the list prefers instead of whichever came first.
+    let find = |names: &[&str]| {
+        names.iter().find_map(|name| {
+            schema
+                .fields()
+                .iter()
+                .position(|field| field.name().trim().eq_ignore_ascii_case(name))
+        })
+    };
+    let Some(price_index) = find(PRICE_COLUMNS) else {
+        return Err(SourceError::file(
+            path.display(),
+            "no price column; expected price,timestamp and optionally symbol",
+        ));
+    };
+    let Some(time_index) = find(TIMESTAMP_COLUMNS) else {
+        return Err(SourceError::file(
+            path.display(),
+            "no timestamp column; expected price,timestamp and optionally symbol",
+        ));
+    };
+    let symbol_index = find(SYMBOL_COLUMNS);
+    if symbol_index.is_none() && options.symbol.is_none() {
+        return Err(SourceError::file(
+            path.display(),
+            "no symbol column and no `symbol` option",
+        ));
+    }
+    let mut symbol = match options.symbol {
+        Some(text) => Some(
+            Symbol::new(text)
+                .map_err(|error| SourceError::invalid_option("symbol", error.to_string()))?,
+        ),
+        None => None,
+    };
 
-    let mut ticks = Vec::new();
+    let mut rows = Vec::new();
     let mut skipped = 0u64;
     // A row number counted from the start of the file, not of its batch: the
     // number a user greps for has to name where the row is.
     let mut row_base = 0usize;
     for batch in reader {
         let batch = batch.map_err(|error| SourceError::file(path.display(), error.to_string()))?;
-        let schema = batch.schema();
-        // The alias list drives, so a file holding both `date` and `timestamp`
-        // reads the one the list prefers instead of whichever came first.
-        let find = |names: &[&str]| {
-            names.iter().find_map(|name| {
-                schema
-                    .fields()
-                    .iter()
-                    .position(|field| field.name().trim().eq_ignore_ascii_case(name))
-            })
-        };
-        let Some(price_index) = find(PRICE_COLUMNS) else {
-            return Err(SourceError::file(
-                path.display(),
-                "no price column; expected price,timestamp and optionally symbol,size,side",
-            ));
-        };
-        let Some(time_index) = find(TIMESTAMP_COLUMNS) else {
-            return Err(SourceError::file(
-                path.display(),
-                "no timestamp column; expected price,timestamp and optionally symbol,size,side",
-            ));
-        };
-
         let price_column = Numbers::of(batch.column(price_index).as_ref(), path, "price")?;
         let time_column = Times::of(batch.column(time_index).as_ref(), path)?;
-        let symbol_column = find(SYMBOL_COLUMNS)
+        let symbol_column = symbol_index
             .map(|index| Text::of(batch.column(index).as_ref(), path, "symbol"))
             .transpose()?;
-        let quantity_column = find(SIZE_COLUMNS)
-            .map(|index| Numbers::of(batch.column(index).as_ref(), path, "size"))
-            .transpose()?;
-        let side_column = find(SIDE_COLUMNS)
-            .map(|index| Text::of(batch.column(index).as_ref(), path, "side"))
-            .transpose()?;
-        if symbol_column.is_none() && options.symbol.is_none() {
-            return Err(SourceError::file(
-                path.display(),
-                "no symbol column and no `symbol` option",
-            ));
-        }
 
         for row in 0..batch.num_rows() {
-            let row_result = row_tick(
+            match row_price(
                 row,
                 &price_column,
                 &time_column,
                 symbol_column.as_ref(),
-                quantity_column.as_ref(),
-                side_column.as_ref(),
+                &mut symbol,
                 options,
-            );
-            match row_result {
-                Some(Ok(tick)) => ticks.push(tick),
-                Some(Err(reason)) => {
+            ) {
+                Ok(parsed) => rows.push(parsed),
+                Err(RowProblem::Skip(reason)) => {
                     warn!("{}: row {}: {reason}", path.display(), row_base + row);
                     skipped += 1;
                 }
-                None => skipped += 1,
+                Err(RowProblem::OtherSymbol(found)) => {
+                    return Err(symbol_mismatch(path, symbol.as_ref(), &found));
+                }
             }
         }
         row_base += batch.num_rows();
     }
-    Ok(Loaded { ticks, skipped })
+    Ok(Loaded {
+        rows,
+        symbol,
+        skipped,
+    })
 }
 
-/// One row as a tick.
+/// One row as `(nanoseconds, price)`.
 ///
-/// `None` when a required value is null, `Some(Err(..))` when it is present but
-/// unreadable.
-fn row_tick(
+/// `None` when a required value is null, `RowProblem::Skip` when it is present
+/// but unreadable.
+fn row_price(
     row: usize,
     price_column: &Numbers,
     time_column: &Times,
     symbol_column: Option<&Text>,
-    quantity_column: Option<&Numbers>,
-    side_column: Option<&Text>,
+    symbol: &mut Option<Symbol>,
     options: &FileOptions<'_>,
-) -> Option<Result<Tick, String>> {
-    let price = price_column.get(row)?;
-    let instant = time_column.get(row, options.timestamp_unit, options.timestamp_unit_explicit)?;
-    let symbol = match symbol_column {
-        Some(column) => {
-            let text = column.get(row)?;
-            if text.is_empty() {
-                return Some(Err("symbol is empty".to_owned()));
-            }
-            match Symbol::new(text) {
-                Ok(symbol) => symbol,
-                Err(error) => return Some(Err(error.to_string())),
-            }
-        }
-        None => match Symbol::new(options.symbol?) {
-            Ok(symbol) => symbol,
-            Err(error) => return Some(Err(error.to_string())),
-        },
-    };
-    let size = match quantity_column {
-        Some(column) => match column.get(row) {
-            Some(quantity) => match Quantity::new(quantity) {
-                Ok(quantity) => quantity,
-                Err(error) => return Some(Err(error.to_string())),
-            },
-            None => Quantity::zero(),
-        },
-        None => Quantity::zero(),
-    };
-    let parsed_side = match side_column {
-        Some(column) => match column.get(row).filter(|text| !text.is_empty()) {
-            None => None,
-            Some(text) => match text.parse::<Side>() {
-                Ok(value) => Some(value),
-                Err(error) => return Some(Err(error.to_string())),
-            },
-        },
-        None => None,
-    };
-    Some(Ok(Tick {
-        symbol,
-        timestamp: instant,
-        price: match Price::new(price) {
-            Ok(price) => price,
-            Err(error) => return Some(Err(error.to_string())),
-        },
-        size,
-        side: parsed_side,
-    }))
+) -> Result<(i64, Decimal), RowProblem> {
+    let price = price_column
+        .get(row)
+        .ok_or_else(|| RowProblem::Skip("missing price".to_owned()))?;
+    let price = Price::new(price).map_err(|error| RowProblem::Skip(error.to_string()))?;
+    let instant = time_column
+        .get(row, options.timestamp_unit, options.timestamp_unit_explicit)
+        .ok_or_else(|| RowProblem::Skip("missing timestamp".to_owned()))?;
+    if let Some(column) = symbol_column {
+        let text = column
+            .get(row)
+            .ok_or_else(|| RowProblem::Skip("missing symbol".to_owned()))?;
+        fold_row_symbol(symbol, text)?;
+    }
+    Ok((
+        instant
+            .as_nanosecond()
+            .try_into()
+            .map_err(|_| RowProblem::Skip("timestamp is out of range".to_owned()))?,
+        price.value(),
+    ))
 }
 
 /// A numeric column, in whichever Arrow type the file used.

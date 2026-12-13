@@ -23,6 +23,7 @@ use rust_decimal::Decimal;
 use crate::{
     source::SourceError,
     tick::{Price, Quantity, Symbol, Tick, Timestamp},
+    tick_column::TickColumns,
     timeframe::{Timeframe, bar_nanos},
 };
 
@@ -55,6 +56,11 @@ pub enum BarError {
     #[display("the timeframe has no duration")]
     InvalidTimeframe,
 
+    /// A tick's price does not fit the series' columns, or the rows name two
+    /// instruments.
+    #[display("{_0}")]
+    Columns(crate::tick_column::ColumnError),
+
     /// The summed volume of one bucket leaves the decimal range.
     #[display("a bucket's volume overflows a decimal")]
     Volume,
@@ -67,6 +73,13 @@ pub enum BarError {
         /// The bar's symbol.
         found: String,
     },
+}
+
+/// A price or a row set the columns could not hold.
+impl From<crate::tick_column::ColumnError> for BarError {
+    fn from(error: crate::tick_column::ColumnError) -> Self {
+        Self::Columns(error)
+    }
 }
 
 /// The tick source reported a failure.
@@ -117,42 +130,37 @@ impl OhlcvBar {
 ///
 /// Ticks must arrive in ascending timestamp order; a tick that lands in a
 /// bucket already closed is late and is dropped.  One series holds one
-/// instrument: a tick of another symbol is an error.
+/// instrument: a second symbol is an error.
 ///
 /// Buckets that received no tick are dropped, timestamps are snapped to the
 /// bucket edges, and every value is rescaled to at least [`BAR_SCALE_DP`].
+/// Volume is zero: a tick carries no size.
 ///
-/// Large inputs aggregate in parallel at bucket boundaries, which produces the
-/// same bars as the sequential pass.
+/// The stream becomes [`TickColumns`](crate::tick_column::TickColumns) and goes
+/// through the one kernel, [`aggregate_columns`], which is parallel for large
+/// series.  A caller that holds columns skips this collect.
 ///
 /// # Errors
 ///
 /// Returns [`BarError::Source`] when the stream fails,
 /// [`BarError::MixedSymbols`] for a second instrument, [`BarError::Timestamp`]
-/// for an instant outside the bar range, and [`BarError::InvalidTimeframe`] for
-/// a zero-length timeframe.
+/// for an instant outside the bar range, [`BarError::InvalidTimeframe`] for a
+/// zero-length timeframe, and [`BarError::Columns`] for a price the columns
+/// cannot hold.
 ///
 /// # Examples
 ///
 /// ```
-/// use std::str::FromStr as _;
+/// use tickdata::{Price, Symbol, Tick, Timeframe, Timestamp, aggregate};
 ///
-/// use tickdata::{Price, Quantity, Side, Symbol, Tick, Timeframe, Timestamp, aggregate};
-///
-/// let tick = |second: i64, price: &str, side: Side| {
+/// let tick = |second: i64, price: &str| {
 ///     Ok(Tick::new(
 ///         Symbol::new("BTCUSD").expect("a valid symbol"),
 ///         Timestamp::from_second(second).expect("a second inside the jiff range"),
 ///         Price::new(price.parse().expect("a decimal")).expect("a positive price"),
-///         Quantity::new("1".parse().expect("a decimal")).expect("a non-negative quantity"),
-///     )
-///     .with_side(side))
+///     ))
 /// };
-/// let ticks = [
-///     tick(0, "98000.5", Side::Buy),
-///     tick(30, "98100.25", Side::Sell),
-///     tick(61, "98200", Side::Buy),
-/// ];
+/// let ticks = [tick(0, "98000.5"), tick(30, "98100.25"), tick(61, "98200")];
 /// let bars = aggregate(ticks, Timeframe::Minutes(1))?;
 ///
 /// // Ticks at 0 s and 30 s fall in minute 0; 61 s opens minute 1.
@@ -174,8 +182,9 @@ pub fn aggregate(
 
 /// Aggregate already-parsed ticks into OHLCV bars.
 ///
-/// The deserialization-free core of [`aggregate`], for callers that hold parsed
-/// ticks.  The same ordering, bucketing and scaling rules apply.
+/// The row-shaped seam: the ticks become columns and the columns go through
+/// [`aggregate_columns`].  Prefer [`aggregate_columns`] when the series is
+/// already columns; this one pays for the conversion.
 ///
 /// # Errors
 ///
@@ -184,14 +193,13 @@ pub fn aggregate(
 /// # Examples
 ///
 /// ```
-/// use tickdata::{Price, Quantity, Symbol, Tick, Timeframe, Timestamp, aggregate_slice};
+/// use tickdata::{Price, Symbol, Tick, Timeframe, Timestamp, aggregate_slice};
 ///
 /// let tick = |second: i64, price: &str| {
 ///     Tick::new(
 ///         Symbol::new("ES").expect("a valid symbol"),
 ///         Timestamp::from_second(second).expect("a second inside the jiff range"),
 ///         Price::new(price.parse().expect("a decimal")).expect("a positive price"),
-///         Quantity::new("1".parse().expect("a decimal")).expect("a non-negative quantity"),
 ///     )
 /// };
 /// let ticks = [tick(0, "100"), tick(90, "101")];
@@ -199,13 +207,60 @@ pub fn aggregate(
 ///
 /// assert_eq!(bars.len(), 1);
 /// assert_eq!(bars[0].tick_count, 2);
-/// assert_eq!(bars[0].volume.as_f64(), 2.0);
+/// assert_eq!(bars[0].volume.as_f64(), 0.0);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn aggregate_slice(ticks: &[Tick], timeframe: Timeframe) -> Result<Vec<OhlcvBar>, BarError> {
+    let columns = TickColumns::from_ticks(ticks.iter().cloned()).map_err(BarError::Columns)?;
+    aggregate_columns(columns.as_slice(), timeframe)
+}
+
+/// Aggregate tick columns into OHLCV bars: the one kernel.
+///
+/// The columns are timestamp-ordered and carry one price scale and one
+/// instrument, so a bucket is opened by its first tick and closed by the first
+/// tick of a later bucket.  Buckets with no tick produce no bar, and every bar
+/// value is rescaled to at least [`BAR_SCALE_DP`].
+///
+/// Large series aggregate in parallel at bucket boundaries, which produces the
+/// same bars as the sequential pass.
+///
+/// # Errors
+///
+/// [`BarError::Timestamp`] for an instant outside the bar range and
+/// [`BarError::InvalidTimeframe`] for a zero-length timeframe.
+///
+/// # Examples
+///
+/// ```
+/// use tickdata::{Price, Symbol, TickColumns, Timeframe, aggregate_columns};
+///
+/// let columns = TickColumns::from_rows(
+///     [
+///         (0, "100".parse().expect("a decimal")),
+///         (61_000_000_000, "101".parse().expect("a decimal")),
+///     ],
+///     Some(Symbol::new("ES").expect("a valid symbol")),
+/// )?;
+/// let bars = aggregate_columns(columns.as_slice(), Timeframe::Minutes(1))?;
+///
+/// assert_eq!(bars.len(), 2);
+/// assert_eq!(bars[1].open.as_f64(), 101.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn aggregate_columns(
+    ticks: crate::tick_column::TickSlice<'_>,
+    timeframe: Timeframe,
+) -> Result<Vec<OhlcvBar>, BarError> {
     let length = timeframe.to_nanos().ok_or(BarError::InvalidTimeframe)?;
+    if ticks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(symbol) = ticks.symbol() else {
+        return Err(BarError::Columns(crate::tick_column::ColumnError::NoSymbol));
+    };
     if ticks.len() < PAR_AGGREGATE_MIN_TICKS {
-        return finish(aggregate_span(ticks, timeframe, length)?, timeframe);
+        return finish(aggregate_span(ticks, timeframe, length, symbol), timeframe);
     }
     // Span boundaries: whole timeframe buckets, packed so every span covers at
     // least `PAR_AGGREGATE_MIN_TICKS` ticks — one span per bucket would mean
@@ -216,12 +271,13 @@ pub fn aggregate_slice(ticks: &[Tick], timeframe: Timeframe) -> Result<Vec<Ohlcv
     while ticks.len() - start > PAR_AGGREGATE_MIN_TICKS {
         let probe = start + PAR_AGGREGATE_MIN_TICKS;
         let bucket_end = timeframe
-            .bucket_start(ticks[probe].timestamp.as_nanosecond())
+            .bucket_start(i128::from(ticks.timestamp(probe)))
             .and_then(|start| i64::checked_add(start, length))
-            .map(i128::from)
             .ok_or(BarError::InvalidTimeframe)?;
-        let end =
-            ticks[probe..].partition_point(|t| t.timestamp.as_nanosecond() < bucket_end) + probe;
+        // Search the tail, not the whole slice: an absolute search assumes the
+        // whole series is sorted, and a caller that handed unsorted columns
+        // would make this loop stand still or cut backwards.
+        let end = probe + ticks.range(probe, ticks.len()).partition_point(bucket_end);
         cuts.push(end);
         start = end;
     }
@@ -233,14 +289,11 @@ pub fn aggregate_slice(ticks: &[Tick], timeframe: Timeframe) -> Result<Vec<Ohlcv
         spans.push((previous, end));
         previous = end;
     }
-    let parts: Vec<Result<Vec<OhlcvBar>, BarError>> = spans
+    let parts: Vec<Vec<OhlcvBar>> = spans
         .into_par_iter()
-        .map(|(from, to)| aggregate_span(&ticks[from..to], timeframe, length))
+        .map(|(from, to)| aggregate_span(ticks.range(from, to), timeframe, length, symbol))
         .collect();
-    let mut bars = Vec::new();
-    for part in parts {
-        bars.extend(part?);
-    }
+    let bars: Vec<OhlcvBar> = parts.into_iter().flatten().collect();
     finish(bars, timeframe)
 }
 
@@ -263,16 +316,13 @@ pub fn aggregate_slice(ticks: &[Tick], timeframe: Timeframe) -> Result<Vec<Ohlcv
 /// # Examples
 ///
 /// ```
-/// use tickdata::{
-///     Price, Quantity, Symbol, Tick, Timeframe, Timestamp, aggregate_bars, aggregate_slice,
-/// };
+/// use tickdata::{Price, Symbol, Tick, Timeframe, Timestamp, aggregate_bars, aggregate_slice};
 ///
 /// let tick = |second: i64, price: &str| {
 ///     Tick::new(
 ///         Symbol::new("ES").expect("a valid symbol"),
 ///         Timestamp::from_second(second).expect("a second inside the jiff range"),
 ///         Price::new(price.parse().expect("a decimal")).expect("a positive price"),
-///         Quantity::new("1".parse().expect("a decimal")).expect("a non-negative quantity"),
 ///     )
 /// };
 /// let ticks = [tick(0, "100"), tick(60, "101"), tick(120, "99")];
@@ -333,38 +383,30 @@ pub fn aggregate_bars(
 ///
 /// A tick that lands in a bucket already closed is late and is dropped.
 fn aggregate_span(
-    ticks: &[Tick],
+    ticks: crate::tick_column::TickSlice<'_>,
     timeframe: Timeframe,
     length: i64,
-) -> Result<Vec<OhlcvBar>, BarError> {
+    symbol: &Symbol,
+) -> Vec<OhlcvBar> {
     let mut bars: Vec<OhlcvBar> = Vec::new();
-    let mut symbol: Option<Symbol> = None;
     let mut open_bucket: Option<i64> = None;
-    for tick in ticks {
-        match &symbol {
-            Some(expected) if *expected != tick.symbol => {
-                return Err(BarError::MixedSymbols {
-                    expected: expected.as_str().to_owned(),
-                    found: tick.symbol.as_str().to_owned(),
-                });
-            }
-            Some(_) => {}
-            None => symbol = Some(tick.symbol.clone()),
-        }
-        let Some(start) = timeframe.bucket_start(tick.timestamp.as_nanosecond()) else {
+    for index in 0..ticks.len() {
+        let Some(start) = timeframe.bucket_start(i128::from(ticks.timestamp(index))) else {
             continue;
         };
         let Some(end) = start.checked_add(length) else {
+            continue;
+        };
+        let Some(price) = ticks.price(index) else {
             continue;
         };
         match open_bucket {
             Some(open) if start < open => {} // a late tick
             Some(open) if start == open => {
                 let bar = bars.last_mut().expect("an open bucket has a bar");
-                bar.high = bar.high.max(tick.price);
-                bar.low = bar.low.min(tick.price);
-                bar.close = tick.price;
-                bar.volume = bar.volume.checked_add(tick.size).ok_or(BarError::Volume)?;
+                bar.high = bar.high.max(price);
+                bar.low = bar.low.min(price);
+                bar.close = price;
                 bar.tick_count += 1;
             }
             _ => {
@@ -372,12 +414,12 @@ fn aggregate_span(
                     continue;
                 };
                 bars.push(OhlcvBar {
-                    symbol: tick.symbol.clone(),
-                    open: tick.price,
-                    high: tick.price,
-                    low: tick.price,
-                    close: tick.price,
-                    volume: tick.size,
+                    symbol: symbol.clone(),
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    volume: Quantity::zero(),
                     ts_open,
                     ts_close,
                     tick_count: 1,
@@ -386,7 +428,7 @@ fn aggregate_span(
             }
         }
     }
-    Ok(bars)
+    bars
 }
 
 /// A bucket start as an instant.
@@ -480,14 +522,13 @@ fn normalize(value: Decimal) -> Option<Decimal> {
     Some(rescaled)
 }
 
-/// A tick at `seconds`, priced at `price` and sized at `size`.
+/// A tick at `seconds`, priced at `price`.
 #[cfg(test)]
-fn tick(seconds: i64, price: f64, size: f64) -> Tick {
+fn tick(seconds: i64, price: f64) -> Tick {
     Tick::new(
         Symbol::new("TEST").expect("a valid symbol"),
         Timestamp::from_second(seconds).expect("a second inside the jiff range"),
         Price::from_f64(price).expect("a finite price"),
-        Quantity::from_f64(size).expect("a finite quantity"),
     )
 }
 
@@ -499,7 +540,7 @@ mod tests {
     fn ticks_at(prices: &[(i64, f64)]) -> Vec<Tick> {
         prices
             .iter()
-            .map(|&(second, price)| tick(second, price, 1.0))
+            .map(|&(second, price)| tick(second, price))
             .collect()
     }
 
@@ -550,6 +591,36 @@ mod tests {
     }
 
     #[test]
+    fn a_series_without_an_instrument_is_an_error() {
+        // A row-shaped tick always names one, so this is reachable only through
+        // the columns API; an empty answer would hide the mistake.
+        let columns = TickColumns::from_rows([(0, "100".parse().unwrap())], None)
+            .expect("a representable price");
+        let error = aggregate_columns(columns.as_slice(), Timeframe::Minutes(1)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BarError::Columns(crate::tick_column::ColumnError::NoSymbol)
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unsorted_columns_terminate_instead_of_spinning() {
+        // The parallel path cuts at bucket edges; an absolute search over an
+        // unsorted slice can answer behind the cursor, which used to stand the
+        // loop still.  The result is not meaningful, but it has to end.
+        let mut timestamps: Vec<i64> = vec![1_000_000_000_000_000_000; 70_000];
+        timestamps[PAR_AGGREGATE_MIN_TICKS] = 0;
+        let prices = vec![1; timestamps.len()];
+        let symbol = Symbol::new("ES").expect("a valid symbol");
+        let columns = TickColumns::from_parts(timestamps, prices, 0, Some(symbol));
+        let bars = aggregate_columns(columns.as_slice(), Timeframe::Minutes(1));
+        assert!(bars.is_ok(), "{bars:?}");
+    }
+
+    #[test]
     fn a_late_tick_is_dropped_not_merged_backwards() {
         // Ticks must arrive sorted; one that lands in a closed bucket would
         // otherwise rewrite a bar that is already behind us.
@@ -566,7 +637,11 @@ mod tests {
         ticks[1].symbol = Symbol::new("OTHER").expect("a valid symbol");
         let error = aggregate_slice(&ticks, Timeframe::Minutes(1)).unwrap_err();
         assert!(
-            matches!(error, BarError::MixedSymbols { ref found, .. } if found == "OTHER"),
+            matches!(
+                error,
+                BarError::Columns(crate::tick_column::ColumnError::MixedSymbols { ref found, .. })
+                    if found == "OTHER"
+            ),
             "{error}"
         );
     }
@@ -582,7 +657,7 @@ mod tests {
             for tenth in 0..6 {
                 let second = hour * 3_600 + tenth * 600;
                 let price = 100.0 + (hour % 37) as f64 + tenth as f64 / 10.0;
-                ticks.push(tick(second, price, 0.5));
+                ticks.push(tick(second, price));
             }
         }
 
@@ -623,11 +698,17 @@ mod tests {
         for i in 0..(PAR_AGGREGATE_MIN_TICKS + 5_000) {
             let second = i64::try_from(i).unwrap();
             let price = 100.0 + f64::from(u32::try_from(i % 97).unwrap());
-            ticks.push(tick(second, price, 1.0));
+            ticks.push(tick(second, price));
         }
-        let parallel = aggregate_slice(&ticks, Timeframe::Minutes(1)).unwrap();
+        let columns = TickColumns::from_ticks(ticks).expect("rows fit");
+        let parallel = aggregate_columns(columns.as_slice(), Timeframe::Minutes(1)).unwrap();
         let sequential = finish(
-            aggregate_span(&ticks, Timeframe::Minutes(1), 60 * 1_000_000_000).unwrap(),
+            aggregate_span(
+                columns.as_slice(),
+                Timeframe::Minutes(1),
+                60 * 1_000_000_000,
+                columns.symbol().expect("a named series"),
+            ),
             Timeframe::Minutes(1),
         )
         .unwrap();
@@ -640,11 +721,17 @@ mod tests {
         // the weekly anchor rather than the epoch; an epoch cut would split one
         // week into two bars with the same label.
         let ticks: Vec<Tick> = (0..(PAR_AGGREGATE_MIN_TICKS + 5_000))
-            .map(|i| tick(i64::try_from(i).unwrap() * 60, 100.0, 1.0))
+            .map(|i| tick(i64::try_from(i).unwrap() * 60, 100.0))
             .collect();
-        let parallel = aggregate_slice(&ticks, Timeframe::Weeks(1)).unwrap();
+        let columns = TickColumns::from_ticks(ticks).expect("rows fit");
+        let parallel = aggregate_columns(columns.as_slice(), Timeframe::Weeks(1)).unwrap();
         let sequential = finish(
-            aggregate_span(&ticks, Timeframe::Weeks(1), 7 * 86_400_000_000_000).unwrap(),
+            aggregate_span(
+                columns.as_slice(),
+                Timeframe::Weeks(1),
+                7 * 86_400_000_000_000,
+                columns.symbol().expect("a named series"),
+            ),
             Timeframe::Weeks(1),
         )
         .unwrap();
@@ -704,13 +791,11 @@ mod tests {
                 Symbol::new("BTCUSD").expect("a valid symbol"),
                 Timestamp::from_second(0).unwrap(),
                 Price::new("98000.123456789".parse().unwrap()).expect("a positive price"),
-                Quantity::new("1".parse().unwrap()).expect("a non-negative quantity"),
             ),
             Tick::new(
                 Symbol::new("BTCUSD").expect("a valid symbol"),
                 Timestamp::from_second(10).unwrap(),
                 Price::new("98000.987654321".parse().unwrap()).expect("a positive price"),
-                Quantity::new("1".parse().unwrap()).expect("a non-negative quantity"),
             ),
         ];
         let bars = aggregate_slice(&ticks, Timeframe::Minutes(1)).unwrap();

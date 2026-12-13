@@ -341,17 +341,20 @@ impl Config {
     /// [`ConfigError::UnknownKind`] for a kind this build does not provide, and
     /// [`ConfigError::Source`] when the kind rejects its settings.
     pub fn build_source(&self, name: &str) -> Result<Box<dyn TickSource>, ConfigError> {
-        self.build_source_with_inputs(name, None)
+        self.build_source_with_inputs(name, None, None)
     }
 
     /// Build a source over a file list the caller already expanded.
     ///
     /// The cache key and the read must name the same files, so a file-backed
-    /// kind takes the list instead of expanding its globs again.
+    /// kind takes the list instead of expanding its globs again, and `digest` is
+    /// that key: it names the source's tick entry, so a series that was parsed
+    /// before answers as columns instead of a file read.
     pub(crate) fn build_source_with_inputs(
         &self,
         name: &str,
         inputs: Option<&[PathBuf]>,
+        digest: Option<&[u8; 32]>,
     ) -> Result<Box<dyn TickSource>, ConfigError> {
         let config = self
             .sources
@@ -364,7 +367,7 @@ impl Config {
             demo::KIND => Ok(Box::new(demo::DemoSource::from_config(name, config)?)),
             feed::KIND => match inputs {
                 Some(files) => Ok(Box::new(feed::FileSource::from_inputs(
-                    name, config, files,
+                    name, config, files, digest,
                 )?)),
                 None => Ok(Box::new(feed::FileSource::from_config(name, config)?)),
             },

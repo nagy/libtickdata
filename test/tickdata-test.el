@@ -34,7 +34,7 @@
     (should (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}T"
                             (plist-get (car ticks) :timestamp)))
     (should (numberp (plist-get (car ticks) :price)))
-    (should (numberp (plist-get (car ticks) :size)))))
+    (should-not (plist-member (car ticks) :size))))
 
 (ert-deftest tickdata-test-limit-stops-early ()
   (should (= (length (tickdata-ticks "demo" 1 tickdata-test-config)) 1)))
@@ -49,6 +49,7 @@
     (should (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}T"
                             (plist-get (car bars) :close-time)))
     (should (stringp (plist-get (car bars) :open)))
+    (should (equal (plist-get (car bars) :volume) "0"))
     (should (= (plist-get (car bars) :ticks) 3))))
 
 (ert-deftest tickdata-test-bars-extent-is-nil-without-a-cache ()

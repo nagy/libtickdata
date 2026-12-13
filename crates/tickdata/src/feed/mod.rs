@@ -19,36 +19,53 @@
 //! | `symbol` | instrument for a file that has no symbol column; a file that carries one must agree |
 //! | `timestamp_unit` | unit of a bare integer timestamp: `s`, `ms`, `us`, `ns` (default `ns`) |
 //!
-//! A price must be positive, a size non-negative, and a symbol non-empty
-//! without whitespace; a row that breaks a rule is skipped and counted. A side
-//! reads `buy`/`sell` or `Bid`/`Ask` and writes back as `buy`/`sell`.
+//! A price must be positive and a symbol non-empty without whitespace; a row
+//! that breaks a rule is skipped and counted.  A tick carries the instant and
+//! the price, nothing else: a `size` and a `side` column are read and dropped,
+//! and bar volume is zero.
 //!
 //! A row that cannot be read is skipped and counted, never fatal: a vendor file
-//! with three broken lines is still a file worth loading. A file that yields no
+//! with three broken lines is still a file worth loading.  A file that yields no
 //! tick at all is an error, because it names the file the user has to look at.
 //!
-//! Ticks from every file are merged and sorted by timestamp, so overlapping or
-//! out-of-order files still produce correct bars, and one series holds one
-//! instrument.
+//! The read is [`TickColumns`]: two `i64` columns and one price scale for the
+//! whole series, so a file's rows never become a `Vec<Tick>`.  Files parse in
+//! parallel, each is sorted on its own, and the merge folds them by
+//! `(timestamp, file index)` straight into the series' columns — the order a
+//! single stable sort over the concatenation produced.  Every file's columns
+//! exist until the merge starts, so the peak is their sum plus the merged
+//! series: 16 bytes per tick twice, against a `Vec<Tick>` (48 bytes and a symbol
+//! per row) twice before.
+//!
+//! Before any file is opened the read asks the store for the series' tick entry
+//! (see [`crate::cache`]) and the process' session memo (see
+//! [`crate::session`]): a series that was parsed before — by another process, or
+//! by another call of this one — answers as columns instead of a file read.
 
 mod csv_file;
 mod parquet_file;
 
 use std::{
-    collections::HashSet,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashSet},
+    fs::File,
     path::{Path, PathBuf},
-    sync::Once,
+    sync::{Arc, Once},
 };
 
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rayon::prelude::*;
+use rust_decimal::Decimal;
 use tracing::warn;
 
 use crate::{
-    TickSource,
+    TickSource, cache,
     config::SourceConfig,
-    option,
+    fingerprint, option,
+    session::{self, Series},
     source::SourceError,
     tick::{Symbol, Tick, Timestamp},
+    tick_column::{TickColumns, TickSlice},
 };
 
 /// Kind name used in a `kind = "..."` config entry.
@@ -65,22 +82,13 @@ pub(super) const PRICE_COLUMNS: &[&str] = &["price", "px", "last"];
 /// Column names accepted for the instrument.
 pub(super) const SYMBOL_COLUMNS: &[&str] = &["symbol", "instrument", "ticker"];
 
-/// Column names accepted for the traded quantity.
-pub(super) const SIZE_COLUMNS: &[&str] = &["size", "quantity", "qty", "volume"];
-
-/// Column names accepted for the side.
-pub(super) const SIDE_COLUMNS: &[&str] = &["side", "aggressor"];
-
-/// Ticks a file set needs before the sort runs on the pool.
-const PAR_SORT_MIN_TICKS: usize = 1 << 16;
-
 /// A file set read once, served in time order.
 #[derive(Debug)]
 pub struct FileSource {
     name: String,
-    ticks: Vec<Tick>,
+    /// The parsed series: its own columns, or the mapping they live in.
+    series: Arc<Series>,
     index: usize,
-    skipped: u64,
 }
 
 impl FileSource {
@@ -94,72 +102,42 @@ impl FileSource {
     pub fn from_config(name: &str, config: &SourceConfig) -> Result<Self, SourceError> {
         let options = FileOptions::from_config(config)?;
         let files = inputs(config)?;
-        Self::read(name, &options, &files)
+        Self::with_files(name, &options, &files, None)
     }
 
     /// Read the file set the caller already expanded.
     ///
-    /// The cache key and the read must name the same files, so the loader
-    /// takes the list instead of expanding the globs a second time.
+    /// The cache key and the read must name the same files, so the loader takes
+    /// the list instead of expanding the globs a second time.  `digest` is that
+    /// key, when the caller computed one: it is what names the tick entry in the
+    /// store.
     pub(crate) fn from_inputs(
         name: &str,
         config: &SourceConfig,
         files: &[PathBuf],
+        digest: Option<&[u8; 32]>,
     ) -> Result<Self, SourceError> {
         let options = FileOptions::from_config(config)?;
-        Self::read(name, &options, files)
+        Self::with_files(name, &options, files, digest)
     }
 
-    /// Parse `files` and hold the merged series.
-    fn read(name: &str, options: &FileOptions<'_>, files: &[PathBuf]) -> Result<Self, SourceError> {
+    /// Wrap the series `files` produce.
+    fn with_files(
+        name: &str,
+        options: &FileOptions<'_>,
+        files: &[PathBuf],
+        digest: Option<&[u8; 32]>,
+    ) -> Result<Self, SourceError> {
         if files.is_empty() {
             return Err(SourceError::invalid_option(
                 "path",
                 "no file matched, so there is no tick to read",
             ));
         }
-        let parsed: Vec<Result<Loaded, SourceError>> =
-            files.par_iter().map(|path| load(path, options)).collect();
-
-        let mut ticks: Vec<Tick> = Vec::new();
-        let mut skipped = 0u64;
-        let mut symbol = match options.symbol {
-            Some(symbol) => Some(
-                Symbol::new(symbol)
-                    .map_err(|error| SourceError::invalid_option("symbol", error.to_string()))?,
-            ),
-            None => None,
-        };
-        for (path, parsed) in files.iter().zip(parsed) {
-            let Loaded {
-                ticks: file_ticks,
-                skipped: file_skipped,
-            } = parsed?;
-            for tick in &file_ticks {
-                match &symbol {
-                    Some(expected) if *expected != tick.symbol => {
-                        return Err(SourceError::file(
-                            path.display(),
-                            format!(
-                                "symbol '{}' does not match '{}'",
-                                tick.symbol.as_str(),
-                                expected.as_str()
-                            ),
-                        ));
-                    }
-                    Some(_) => {}
-                    None => symbol = Some(tick.symbol.clone()),
-                }
-            }
-            ticks.extend(file_ticks);
-            skipped += file_skipped;
-        }
-        sort_by_timestamp(&mut ticks);
         Ok(Self {
             name: name.to_owned(),
-            ticks,
+            series: read(options, files, digest)?,
             index: 0,
-            skipped,
         })
     }
 }
@@ -170,11 +148,11 @@ impl TickSource for FileSource {
     }
 
     fn skipped(&self) -> u64 {
-        self.skipped
+        self.series.skipped()
     }
 
-    fn ticks(&self) -> Option<&[Tick]> {
-        Some(&self.ticks)
+    fn columns(&self) -> Option<TickSlice<'_>> {
+        Some(self.series.slice())
     }
 }
 
@@ -182,15 +160,97 @@ impl Iterator for FileSource {
     type Item = Result<Tick, SourceError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let tick = self.ticks.get(self.index)?;
-        self.index += 1;
-        Some(Ok(tick.clone()))
+        let slice = self.series.slice();
+        // A row the columns cannot turn into a `Tick` (a corrupt entry's
+        // mantissa, an instant outside the calendar) is skipped, not treated as
+        // the end of the stream: the rows after it are still there.
+        while self.index < slice.len() {
+            let tick = slice.tick(self.index);
+            self.index += 1;
+            if let Some(tick) = tick {
+                return Some(Ok(tick));
+            }
+        }
+        None
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.ticks.len() - self.index;
-        (remaining, Some(remaining))
+        // Rows are skipped without being counted here, so the exact length is
+        // only an upper bound.
+        (0, Some(self.series.slice().len() - self.index))
     }
+}
+
+/// The series `files` produce: the store's, the session's, or a fresh parse that
+/// is written back to both.
+///
+/// The store is asked first when the caller has a digest: it is
+/// content-addressed, so a hit is the content the caller named, while the memo's
+/// stamp comparison is the weaker `(mtime, size)` test.  With the cache off the
+/// memo is the only answer available.
+fn read(
+    options: &FileOptions<'_>,
+    files: &[PathBuf],
+    digest: Option<&[u8; 32]>,
+) -> Result<Arc<Series>, SourceError> {
+    let stamps = fingerprint::of_paths(files);
+    let key = session_key(files, options, digest);
+    if let Some(mapped) = digest.and_then(cache::try_load_ticks) {
+        let series = Arc::new(Series::mapped(mapped));
+        session::put(key, stamps, Arc::clone(&series));
+        return Ok(series);
+    }
+    if let Some(series) = session::get(&key, &stamps) {
+        // A series this process parsed while the cache was off has no entry yet;
+        // write what the memo holds so the next process does not read the files.
+        if let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
+            cache::store_ticks(digest, columns, series.skipped());
+        }
+        return Ok(series);
+    }
+    let (columns, skipped) = read_sources(files, options)?;
+    // Write the series, then serve it from its own mapping: the buffer the parse
+    // built drops, and the columns become page cache.
+    if let Some(digest) = digest
+        && cache::store_ticks(digest, &columns, skipped)
+        && let Some(mapped) = cache::try_load_ticks(digest)
+    {
+        let series = Arc::new(Series::mapped(mapped));
+        session::put(key, stamps, Arc::clone(&series));
+        return Ok(series);
+    }
+    let series = Arc::new(Series::columns(columns, skipped));
+    session::put(key, stamps, Arc::clone(&series));
+    Ok(series)
+}
+
+/// The memo key of one file set.
+///
+/// A content digest is the identity of every series it can name, so a caller
+/// that has one keys the memo by it and a changed file is a different key.  With
+/// no digest the key is the file list and every option that changes what the
+/// parse produces, and the entry's stamps decide whether it still holds.
+fn session_key(files: &[PathBuf], options: &FileOptions<'_>, digest: Option<&[u8; 32]>) -> Vec<u8> {
+    let mut key = Vec::with_capacity(64);
+    if let Some(digest) = digest {
+        key.extend_from_slice(b"digest\0");
+        key.extend_from_slice(digest);
+        return key;
+    }
+    for file in files {
+        key.extend_from_slice(file.as_os_str().as_encoded_bytes());
+        key.push(0);
+    }
+    key.extend_from_slice(b"\0");
+    key.extend_from_slice(options.symbol.unwrap_or_default().as_bytes());
+    key.extend_from_slice(b"\0");
+    key.extend_from_slice(options.timestamp_unit.name().as_bytes());
+    key.push(if options.timestamp_unit_explicit {
+        b'+'
+    } else {
+        b'-'
+    });
+    key
 }
 
 /// The files this config reads, without reading them.
@@ -219,8 +279,48 @@ pub(crate) fn inputs(config: &SourceConfig) -> Result<Vec<PathBuf>, SourceError>
 /// What one file contributed.
 #[derive(Debug)]
 pub(super) struct Loaded {
-    pub(super) ticks: Vec<Tick>,
+    /// The file's ticks, as `(nanoseconds, price)` rows in file order.
+    pub(super) rows: Vec<(i64, Decimal)>,
+    /// The one instrument the file names, when it says.
+    pub(super) symbol: Option<Symbol>,
     pub(super) skipped: u64,
+}
+
+/// One parsed row, or why it is not a tick.
+pub(super) enum RowProblem {
+    /// The row is unreadable: count it and go on.
+    Skip(String),
+    /// The row names another instrument, which fails the file.
+    OtherSymbol(String),
+}
+
+/// Fold the instrument a row names into the file's one symbol.
+pub(super) fn fold_row_symbol(symbol: &mut Option<Symbol>, text: &str) -> Result<(), RowProblem> {
+    if text.is_empty() {
+        return Err(RowProblem::Skip("symbol is empty".to_owned()));
+    }
+    match symbol {
+        Some(known) if known.as_str() != text => Err(RowProblem::OtherSymbol(text.to_owned())),
+        Some(_) => Ok(()),
+        None => match Symbol::new(text) {
+            Ok(found) => {
+                *symbol = Some(found);
+                Ok(())
+            }
+            Err(error) => Err(RowProblem::Skip(error.to_string())),
+        },
+    }
+}
+
+/// The error a file whose rows name two instruments fails with.
+pub(super) fn symbol_mismatch(path: &Path, expected: Option<&Symbol>, found: &str) -> SourceError {
+    SourceError::file(
+        path.display(),
+        format!(
+            "symbol '{found}' does not match '{}'",
+            expected.map_or("", Symbol::as_str)
+        ),
+    )
 }
 
 /// The options a file read needs.
@@ -276,6 +376,16 @@ impl TimestampUnit {
             "us" | "usec" | "microsecond" | "microseconds" => Some(Self::Microsecond),
             "ns" | "nsec" | "nanosecond" | "nanoseconds" => Some(Self::Nanosecond),
             _ => None,
+        }
+    }
+
+    /// The short name the option was written as.
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Second => "s",
+            Self::Millisecond => "ms",
+            Self::Microsecond => "us",
+            Self::Nanosecond => "ns",
         }
     }
 
@@ -382,21 +492,17 @@ fn has_glob_meta(pattern: &str) -> bool {
 
 /// Read one file, dispatching on its extension.
 fn load(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, SourceError> {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default();
-    let loaded = if extension.eq_ignore_ascii_case("parquet") {
+    let loaded = if is_parquet(path) {
         parquet_file::load(path, options)?
     } else {
         csv_file::load(path, options)?
     };
-    if loaded.ticks.is_empty() {
+    if loaded.rows.is_empty() {
         return Err(SourceError::file(
             path.display(),
             format!(
                 "no tick in the file ({} row(s) skipped); expected tick columns price,timestamp \
-                 and optionally symbol,size,side",
+                 and optionally symbol",
                 loaded.skipped
             ),
         ));
@@ -411,14 +517,160 @@ fn load(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, SourceError> {
     Ok(loaded)
 }
 
-/// Sort the merged series by timestamp, stable so equal instants keep file order
-/// and therefore the same intra-bucket open and close.
-fn sort_by_timestamp(ticks: &mut [Tick]) {
-    if ticks.len() >= PAR_SORT_MIN_TICKS {
-        ticks.par_sort_by_key(|tick| tick.timestamp);
-    } else {
-        ticks.sort_by_key(|tick| tick.timestamp);
+/// Whether the file is a Parquet file, by its extension.
+fn is_parquet(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("parquet"))
+}
+
+/// Parse every source and merge the files into one ordered series.
+///
+/// Files parse in parallel; the merge is ordered by `(timestamp, file index)`,
+/// which is exactly what a single stable sort over the concatenation produced —
+/// equal-timestamp ticks keep file order, and rows inside a file keep their own.
+fn read_sources(
+    files: &[PathBuf],
+    options: &FileOptions<'_>,
+) -> Result<(TickColumns, u64), SourceError> {
+    let parsed: Vec<Result<(TickColumns, u64), SourceError>> = files
+        .par_iter()
+        .map(|path| load_source(path, options))
+        .collect();
+    let mut columns = Vec::with_capacity(parsed.len());
+    let mut symbol: Option<Symbol> = None;
+    let mut skipped = 0u64;
+    for (path, file) in files.iter().zip(parsed) {
+        let (file_columns, file_skipped) = file?;
+        // Each file already enforced a single symbol for its own rows, so this
+        // is the cross-file rule.
+        if let Some(found) = file_columns.symbol() {
+            ensure_symbol(&mut symbol, found, path)?;
+        }
+        skipped += file_skipped;
+        columns.push(file_columns);
     }
+    let (timestamps, mantissas, price_scale) = merge_sources(files, &mut columns)?;
+    Ok((
+        TickColumns::from_parts(timestamps, mantissas, price_scale, symbol),
+        skipped,
+    ))
+}
+
+/// Parse one source file into its own columns.
+///
+/// A file that produced rows but not one tick is not tick data, and saying so
+/// here names the file: the per-row errors alone read like a corrupt tick file.
+fn load_source(path: &Path, options: &FileOptions<'_>) -> Result<(TickColumns, u64), SourceError> {
+    let Loaded {
+        rows,
+        symbol,
+        skipped,
+    } = load(path, options)?;
+    let columns = TickColumns::from_rows(rows, symbol)
+        .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+    Ok((columns, skipped))
+}
+
+/// Widen every file to one scale, sort it, and merge the files in order.
+///
+/// One scale per series is what makes a price comparable as an `i64`; widening
+/// multiplies a mantissa by a power of ten, which is exact, and a value that
+/// would not fit is refused rather than rounded.
+fn merge_sources(
+    paths: &[PathBuf],
+    files: &mut [TickColumns],
+) -> Result<(Vec<i64>, Vec<i64>, u32), SourceError> {
+    let price_scale = files
+        .iter()
+        .map(TickColumns::price_scale)
+        .max()
+        .unwrap_or(0);
+    for (file, path) in files.iter_mut().zip(paths) {
+        if !file.rescale_to(price_scale) {
+            return Err(SourceError::file(
+                path.display(),
+                format!(
+                    "a price in this file does not fit an i64 at the series scale {price_scale}, \
+                     which another file's price sets"
+                ),
+            ));
+        }
+        file.sort_by_timestamp();
+    }
+
+    let total: usize = files.iter().map(TickColumns::len).sum();
+    let mut timestamps = Vec::with_capacity(total);
+    let mut mantissas = Vec::with_capacity(total);
+    // One cursor per file, ordered by the next instant and then by file index.
+    let mut heap: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::with_capacity(files.len());
+    let mut cursors = vec![0usize; files.len()];
+    for (index, file) in files.iter().enumerate() {
+        if let Some(ts) = file.as_slice().timestamps().first() {
+            heap.push(Reverse((*ts, index)));
+        }
+    }
+    while let Some(Reverse((ts, index))) = heap.pop() {
+        let slice = files[index].as_slice();
+        timestamps.push(ts);
+        mantissas.push(slice.mantissa(cursors[index]));
+        cursors[index] += 1;
+        if let Some(next) = slice.timestamps().get(cursors[index]) {
+            heap.push(Reverse((*next, index)));
+        }
+    }
+    Ok((timestamps, mantissas, price_scale))
+}
+
+/// Check a file's instrument against the series', and take it when it is the
+/// first one named.
+fn ensure_symbol(
+    expected: &mut Option<Symbol>,
+    found: &Symbol,
+    path: &Path,
+) -> Result<(), SourceError> {
+    match expected {
+        Some(known) if known != found => Err(SourceError::file(
+            path.display(),
+            format!(
+                "symbol '{}' does not match '{}'",
+                found.as_str(),
+                known.as_str()
+            ),
+        )),
+        Some(_) => Ok(()),
+        None => {
+            *expected = Some(found.clone());
+            Ok(())
+        }
+    }
+}
+
+/// How many rows a file holds, without reading them into memory.
+///
+/// A Parquet file answers from its footer; a CSV file counts its records, which
+/// still parses the file but holds none of it.  The count is rows, not ticks: a
+/// row the loader would skip is counted too, and nothing here parses a column
+/// name.  For a status line or a progress bar, not for a read; `ticks` and
+/// `bars` report how many rows they actually skipped.
+///
+/// # Errors
+///
+/// [`SourceError::File`] when the file cannot be opened or has no readable
+/// footer.
+pub fn count_rows(path: &Path) -> Result<u64, SourceError> {
+    let count = if is_parquet(path) {
+        let file = File::open(path)
+            .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+        u64::try_from(builder.metadata().file_metadata().num_rows()).unwrap_or(0)
+    } else {
+        let mut reader = csv::Reader::from_path(path)
+            .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+        u64::try_from(reader.records().count()).unwrap_or(u64::MAX)
+    };
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -492,6 +744,28 @@ mod tests {
     }
 
     #[test]
+    fn equal_instants_keep_file_order() {
+        // The intra-bucket open and close of the bars built from this series
+        // follow the merge order, so the file order has to be the tie-break.
+        let scratch = Scratch::new("ties");
+        scratch.write("a.csv", "timestamp,price\n2024-01-01T00:00:00Z,100\n");
+        scratch.write("b.csv", "timestamp,price\n2024-01-01T00:00:00Z,101\n");
+        let ticks = read(&format!(
+            "[sources.ticks]\nkind = \"files\"\npaths = [\"{0}/a.csv\", \"{0}/b.csv\"]\nsymbol = \
+             \"ES\"\n",
+            scratch.0.display()
+        ))
+        .expect("a readable file set");
+        assert_eq!(
+            ticks
+                .iter()
+                .map(|tick| tick.price.as_f64())
+                .collect::<Vec<_>>(),
+            vec![100.0, 101.0]
+        );
+    }
+
+    #[test]
     fn a_glob_names_every_file_it_matches() {
         let scratch = Scratch::new("glob");
         scratch.write("es-1.csv", "timestamp,price\n1704067200000000000,100\n");
@@ -554,9 +828,8 @@ mod tests {
 
     #[test]
     fn a_parquet_float_lands_on_the_tick_scale() {
-        // The bar archive takes the widest price scale and stores each mantissa
-        // in eight bytes; a float that keeps its binary tail overflows that and
-        // silently disables the cache for every parquet source.
+        // A float that keeps its binary tail carries 28 digits, which the tick
+        // scale is the one place to round.
         let scratch = Scratch::new("parquet-scale");
         let path = scratch.0.join("ticks.parquet");
         write_parquet(&path);
@@ -568,8 +841,7 @@ mod tests {
         assert!(
             ticks
                 .iter()
-                .all(|tick| tick.price.value().scale() <= crate::TICK_SCALE_DP
-                    && tick.size.value().scale() <= crate::TICK_SCALE_DP),
+                .all(|tick| tick.price.value().scale() <= crate::TICK_SCALE_DP),
             "a float must cross at the tick scale: {ticks:?}"
         );
     }
@@ -596,19 +868,73 @@ mod tests {
         .expect("a readable parquet file");
         assert_eq!(ticks.len(), 2);
         assert_eq!(ticks[0].symbol.as_str(), "ES");
-        // 100.1 and 0.3 have no exact binary form: a float that keeps its tail
-        // would report 100.09999999… and a size that never fits a cache column.
+        // 100.1 has no exact binary form: a float that keeps its tail would
+        // report 100.09999999… and a size that never fits a cache column.
         assert_eq!(ticks[0].price.value().normalize().to_string(), "100.1");
-        assert_eq!(ticks[0].size.value().normalize().to_string(), "0.3");
-        assert_eq!(ticks[0].side, Some(crate::Side::Buy));
-        assert_eq!(ticks[1].side, None);
         assert_eq!(
             ticks[1].timestamp.as_millisecond(),
             ticks[0].timestamp.as_millisecond() + 60_000
         );
     }
 
+    #[test]
+    fn one_file_set_is_parsed_once_per_process() {
+        // The session memo is what keeps a second timeframe from reading and
+        // sorting the same files again; an edited file must replace its entry.
+        let scratch = Scratch::new("session");
+        let path = scratch.write("ticks.csv", "timestamp,price\n2024-01-01T00:00:00Z,100\n");
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\nsymbol = \"ES\"\n",
+            path.display()
+        ))
+        .expect("a parseable config");
+        let source = &config.sources["ticks"];
+
+        let first = FileSource::from_config("ticks", source).expect("a readable file");
+        let second = FileSource::from_config("ticks", source).expect("a readable file");
+        assert!(
+            std::sync::Arc::ptr_eq(&first.series, &second.series),
+            "a second read of unchanged files must not parse them again"
+        );
+
+        scratch.write(
+            "ticks.csv",
+            "timestamp,price\n2024-01-01T00:00:00Z,101\n2024-01-01T00:01:00Z,102\n",
+        );
+        let third = FileSource::from_config("ticks", source).expect("a readable file");
+        assert!(
+            !std::sync::Arc::ptr_eq(&first.series, &third.series),
+            "an edited file must not be served from the session memo"
+        );
+        assert_eq!(third.series.slice().len(), 2);
+
+        // The replacement has to be the memoized series: keeping the first one
+        // would miss on stamps forever and re-parse the files on every read.
+        let fourth = FileSource::from_config("ticks", source).expect("a readable file");
+        assert!(
+            std::sync::Arc::ptr_eq(&third.series, &fourth.series),
+            "the edited series must replace its entry"
+        );
+    }
+
+    #[test]
+    fn a_row_count_reads_the_footer_not_the_rows() {
+        let scratch = Scratch::new("count");
+        let path = scratch.0.join("ticks.parquet");
+        write_parquet(&path);
+        assert_eq!(count_rows(&path).expect("a readable parquet file"), 2);
+
+        let csv = scratch.write(
+            "ticks.csv",
+            "timestamp,price\n2024-01-01T00:00:00Z,100\n2024-01-01T00:01:00Z,101\n",
+        );
+        assert_eq!(count_rows(&csv).expect("a readable csv file"), 2);
+    }
+
     /// A two-row parquet file: symbol, price, size, side, millisecond time.
+    ///
+    /// The size and side columns are here on purpose: a file that carries them
+    /// still reads, and they reach no tick.
     fn write_parquet(path: &Path) {
         let schema = Arc::new(Schema::new(vec![
             Field::new("symbol", DataType::Utf8, false),

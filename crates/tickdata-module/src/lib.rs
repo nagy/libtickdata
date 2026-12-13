@@ -6,12 +6,11 @@
 //! Returned ticks and bars are property lists:
 //!
 //! ```text
-//! (:source "demo" :symbol "ES" :timestamp "2024-01-01T00:00:00Z"
-//!  :price 100.0 :size 1.0)
+//! (:source "demo" :symbol "ES" :timestamp "2024-01-01T00:00:00Z" :price 100.0)
 //!
 //! (:source "demo" :symbol "ES" :open-time "2024-01-01T00:00:00Z"
 //!  :close-time "2024-01-01T00:01:00Z" :open "100.00000" :high "114.75000"
-//!  :low "100.00000" :close "114.75000" :volume "60.00000" :ticks 60)
+//!  :low "100.00000" :close "114.75000" :volume "0" :ticks 60)
 //! ```
 //!
 //! Failures signal the built-in `error` condition; `tickdata.el` catches it
@@ -255,10 +254,6 @@ fn tick_plist<'e>(env: &'e Env, source: &str, tick: &Tick) -> Result<Value<'e>> 
         tick.timestamp.to_string().into_lisp(env)?,
         env.intern(":price")?,
         tick.price.as_f64().into_lisp(env)?,
-        env.intern(":size")?,
-        tick.size.as_f64().into_lisp(env)?,
-        env.intern(":side")?,
-        tick.side.map(tickdata::Side::as_str).into_lisp(env)?,
     ];
     env.list(&values)
 }

@@ -133,8 +133,11 @@ fn the_demo_source_renders_its_ticks_as_json() {
     assert_eq!(tick["symbol"], "ES");
     assert_eq!(tick["timestamp"], "2024-01-01T00:00:00Z");
     assert_eq!(tick["price"], 100.0);
-    assert_eq!(tick["size"], 1.0);
-    assert!(tick.get("side").is_none(), "the demo feed names no side");
+    assert!(
+        tick.get("size").is_none(),
+        "a tick carries the instant and the price: {tick}"
+    );
+    assert!(tick.get("side").is_none(), "a tick names no side: {tick}");
 
     let second: serde_json::Value = serde_json::from_str(lines[1]).expect("a JSON line");
     assert_eq!(second["timestamp"], "2024-01-01T00:00:01Z");

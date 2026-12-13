@@ -1,6 +1,6 @@
 //! The source interface every tick producer implements.
 
-use crate::tick::Tick;
+use crate::{tick::Tick, tick_column::TickSlice};
 
 /// A named stream of ticks.
 ///
@@ -21,11 +21,12 @@ pub trait TickSource: Iterator<Item = Result<Tick, SourceError>> {
         0
     }
 
-    /// The whole series when the source already holds it.
+    /// The whole series as columns, when the source already holds it.
     ///
-    /// A caller that has this slice can aggregate without cloning every tick;
-    /// a streaming source answers `None` and uses the iterator.
-    fn ticks(&self) -> Option<&[Tick]> {
+    /// A caller that has the columns aggregates without building a [`Tick`] per
+    /// row; a streaming source answers `None` and the aggregator collects the
+    /// iterator instead.
+    fn columns(&self) -> Option<TickSlice<'_>> {
         None
     }
 }

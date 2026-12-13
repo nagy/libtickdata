@@ -9,8 +9,10 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
 
 ## Layout
 
-- `crates/tickdata` — the library: tick and bar types, timeframes, config, the
-  `demo` and `files` kinds, aggregation, the Nix-store cache.
+- `crates/tickdata` — the library: tick and bar types, tick columns, timeframes,
+  config, the `demo` and `files` kinds, aggregation, the Nix-store cache (a
+  mapped tick entry per source, a mapped bar entry per timeframe) and the
+  process' parsed-series memo.
 - `crates/tickdata-cli` — the `tickdata` command; `testdata/` holds the golden
   snapshots.
 - `crates/tickdata-py` — pyo3 extension module, built as a wheel by maturin.
@@ -32,9 +34,16 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
 - A kind whose output depends on an input outside its option table must add that
   input to `cache::source_digest_with`. Enforced for the `files` kind by
   `a_file_source_key_follows_the_bytes`; a new kind needs its own.
-- Prices and sizes are `Decimal` from parse to bar. `f64` crosses only in
+- Prices are `Decimal` from parse to bar. `f64` crosses only in
   `Price::from_f64`/`Quantity::from_f64`, at `TICK_SCALE_DP`, for sources that
   compute in floats.
+- A tick carries the instant and the price. It has no size and no side, and a
+  bar's volume is zero: a `size` or `side` column in a vendor file is read and
+  dropped, never a reason to skip a row.
+- A tick series is two `i64` columns and one scale (`TickColumns`). A reader
+  takes a `TickSlice`; a `Vec<Tick>` exists only at the parse seam and in the
+  bindings. Widening a mantissa is exact or refused, never rounded, and one
+  series holds one instrument.
 - `Price` is strictly positive, `Quantity` non-negative, and `Symbol` non-empty
   without whitespace. Their constructors return `Result`, and serde revalidates;
   a feed row that breaks a rule is skipped, never wrapped.
@@ -46,13 +55,25 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
   the same path list, so an entry can never name bytes the run did not read.
 - `digest::DOMAIN` moves with `hash_files` or `Fingerprint`; without the bump a
   new hash pass would reuse an old stored digest.
-- A source that already holds its ticks answers `TickSource::ticks`; aggregate
-  that slice instead of cloning every tick through the iterator.
+- A source that already holds its ticks answers `TickSource::columns`; aggregate
+  that slice instead of cloning every tick through the iterator. `load_bars`
+  goes through `aggregate_columns`, the one kernel.
+- A file source never builds a `Vec<Tick>`: files parse in parallel into
+  columns, each is sorted on its own, and the merge folds them by
+  `(timestamp, file index)` straight into the series' columns.
 - Never hold a lock across rayon work. A worker parked on a lock is a worker the
   hash or the aggregation cannot use. Enforced by
   `digest::tests::concurrent_reads_agree`.
-- Bump `CACHE_EPOCH` and the `MAGIC` version byte together when the bar archive
-  layout moves. rkyv's byte check accepts both layouts.
+- Bump `CACHE_EPOCH` and the `MAGIC` version byte together when either archive
+  layout moves: the bar archive and the flat tick archive. rkyv's byte check
+  accepts both layouts, and the tick archive's header is read by hand.
+- A tick entry is keyed by the source digest and carries no timeframe; the
+  entry is the whole merged series, so every timeframe maps it. A bar entry
+  carries its timeframe. Both live in the same store and neither is rooted.
+- The parsed series is memoized per file set for the life of the process
+  (`session.rs`), validated against the files' fingerprints. Never hold that
+  lock across a parse: a worker parked on a lock is a worker the read cannot
+  use, and a race that parses twice keeps the first result.
 - Regenerate the golden snapshots instead of hand-editing them; see
   `crates/tickdata-cli/testdata/README.md`.
 - The elisp library stays a library: no modes, no keybindings.

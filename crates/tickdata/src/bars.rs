@@ -5,6 +5,11 @@
 //! failure on the cache side is a miss.  A write happens on the way past, so the
 //! next process does not aggregate at all.
 //!
+//! A miss aggregates from the source's tick series, which has an entry of its
+//! own: the first run parses and sorts the files once and stores the columns, so
+//! a later timeframe maps the series and folds it into bars instead of reading
+//! the files again.
+//!
 //! [`load_bars`] aggregates **chained**: it builds each timeframe from the largest
 //! standard rung that tiles it exactly (see [`chain_sub_timeframe`]), then
 //! aggregates that result up.  The output matches a direct tick aggregation, and
@@ -13,7 +18,7 @@
 use std::path::PathBuf;
 
 use crate::{
-    bar::{BarError, OhlcvBar, aggregate, aggregate_bars, aggregate_slice},
+    bar::{BarError, OhlcvBar, aggregate, aggregate_bars, aggregate_columns},
     cache,
     config::{Config, ConfigError},
     feed,
@@ -191,7 +196,10 @@ pub fn load_bars_uncached(
     name: &str,
     timeframe: Timeframe,
 ) -> Result<BarSeries, LoadError> {
-    let mut source = config.build_source(name)?;
+    // The session memo still applies with the cache off, and it keys on the file
+    // list, so a file-backed kind expands its globs here as well.
+    let inputs = file_inputs(config, name);
+    let mut source = config.build_source_with_inputs(name, inputs.as_deref(), None)?;
     let bars = aggregate_source(&mut source, timeframe)?;
     Ok(BarSeries {
         bars,
@@ -278,22 +286,34 @@ fn load_bars_inner(
             skipped: chained.skipped,
         });
     }
-    let mut source = config.build_source_with_inputs(name, inputs)?;
+    let mut source = config.build_source_with_inputs(name, inputs, Some(digest))?;
     let bars = aggregate_source(&mut source, timeframe)?;
     let skipped = source.skipped();
     cache::store_cached(digest, timeframe, &bars, skipped);
     Ok(BarSeries { bars, skipped })
 }
 
-/// Aggregate a source without cloning a series it already holds.
+/// Aggregate a source without building a row per tick it already holds.
 fn aggregate_source(
     source: &mut Box<dyn TickSource>,
     timeframe: Timeframe,
 ) -> Result<Vec<OhlcvBar>, BarError> {
-    if let Some(ticks) = source.ticks() {
-        return aggregate_slice(ticks, timeframe);
+    if let Some(columns) = source.columns() {
+        return aggregate_columns(columns, timeframe);
     }
     aggregate(&mut **source, timeframe)
+}
+
+/// The files a source reads, when it reads files.
+///
+/// `None` for any other kind, and for a file kind whose patterns do not expand —
+/// building the source then reports the real failure.
+fn file_inputs(config: &Config, name: &str) -> Option<Vec<PathBuf>> {
+    let source = config.sources.get(name)?;
+    if source.kind != feed::KIND {
+        return None;
+    }
+    feed::inputs(source).ok()
 }
 
 #[cfg(test)]
@@ -391,6 +411,52 @@ mod tests {
         let chained = load_bars(&config, "demo", Timeframe::Minutes(5)).unwrap();
         assert_eq!(chained, direct);
         assert_ne!(direct.bars.len(), 0);
+    }
+
+    #[test]
+    fn a_file_source_writes_one_tick_entry_for_every_timeframe() {
+        use std::fmt::Write as _;
+
+        let dir = std::env::temp_dir().join(format!("tickdata-bars-ticks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a creatable scratch directory");
+        let path = dir.join("ticks.csv");
+        let mut csv = String::from("timestamp,price,symbol\n");
+        for minute in 0..10 {
+            writeln!(csv, "2024-01-01T00:0{minute}:00Z,{},ES", 100 + minute)
+                .expect("writing to a String never fails");
+        }
+        std::fs::write(&path, csv).expect("a written file");
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
+            path.display()
+        ))
+        .expect("a valid config");
+        let source = &config.sources["ticks"];
+        let inputs = feed::inputs(source).expect("one listed file");
+        let digest = cache::source_digest_with("ticks", source, Some(&inputs)).expect("a digest");
+        assert!(
+            cache::try_load_ticks(&digest).is_none(),
+            "nothing parsed this series yet"
+        );
+
+        let first = load_bars(&config, "ticks", Timeframe::Minutes(1)).expect("a loadable source");
+        assert_eq!(first.bars.len(), 10);
+        let mapped = cache::try_load_ticks(&digest).expect("the tick entry the load writes");
+        assert_eq!(mapped.slice().len(), 10);
+        assert_eq!(
+            mapped.slice().price(0).expect("a valid price").as_f64(),
+            100.0
+        );
+
+        // A second timeframe reuses that series instead of reading the file
+        // again, and answers exactly what a direct aggregation does.
+        let chained =
+            load_bars(&config, "ticks", Timeframe::Minutes(5)).expect("a loadable source");
+        let direct =
+            load_bars_uncached(&config, "ticks", Timeframe::Minutes(5)).expect("a loadable source");
+        assert_eq!(chained, direct);
+        assert_eq!(chained.bars.len(), 2);
+        std::fs::remove_dir_all(&dir).expect("a removable scratch directory");
     }
 
     #[test]

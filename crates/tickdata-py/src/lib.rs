@@ -26,12 +26,6 @@ pub struct PyTick {
     /// Price.
     #[pyo3(get)]
     price: f64,
-    /// Traded quantity.
-    #[pyo3(get)]
-    size: f64,
-    /// Which side printed, when the source says: `"buy"`, `"sell"` or `None`.
-    #[pyo3(get)]
-    side: Option<String>,
 }
 
 impl From<&Tick> for PyTick {
@@ -40,8 +34,6 @@ impl From<&Tick> for PyTick {
             symbol: tick.symbol.as_str().to_owned(),
             timestamp: tick.timestamp.to_string(),
             price: tick.price.as_f64(),
-            size: tick.size.as_f64(),
-            side: tick.side.map(|side| side.as_str().to_owned()),
         }
     }
 }
@@ -50,8 +42,8 @@ impl From<&Tick> for PyTick {
 impl PyTick {
     fn __repr__(&self) -> String {
         format!(
-            "Tick(symbol={:?}, timestamp={:?}, price={}, size={}, side={:?})",
-            self.symbol, self.timestamp, self.price, self.size, self.side
+            "Tick(symbol={:?}, timestamp={:?}, price={})",
+            self.symbol, self.timestamp, self.price
         )
     }
 }

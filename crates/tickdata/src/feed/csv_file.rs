@@ -9,8 +9,9 @@
 //! ```
 //!
 //! `price` and `timestamp` are required.  `symbol` falls back to the source's
-//! `symbol` option, `size` to zero, and `side` to nothing.  A timestamp is RFC
-//! 3339 or a bare integer in the configured unit.
+//! `symbol` option.  A `size` and a `side` column are read and dropped: a tick is
+//! the instant and the price, and bar volume is zero.  A timestamp is RFC 3339 or
+//! a bare integer in the configured unit.
 
 use std::{fs::File, io::BufReader, path::Path};
 
@@ -19,12 +20,12 @@ use rust_decimal::Decimal;
 use tracing::warn;
 
 use super::{
-    FileOptions, Loaded, PRICE_COLUMNS, SIDE_COLUMNS, SIZE_COLUMNS, SYMBOL_COLUMNS,
-    TIMESTAMP_COLUMNS, timestamp,
+    FileOptions, Loaded, PRICE_COLUMNS, RowProblem, SYMBOL_COLUMNS, TIMESTAMP_COLUMNS,
+    fold_row_symbol, symbol_mismatch, timestamp,
 };
 use crate::{
     source::SourceError,
-    tick::{Price, Quantity, Side, Symbol, Tick},
+    tick::{Price, Symbol},
 };
 
 /// Where one field sits in a record.
@@ -32,8 +33,6 @@ struct Columns {
     timestamp: usize,
     price: usize,
     symbol: Option<usize>,
-    size: Option<usize>,
-    side: Option<usize>,
 }
 
 impl Columns {
@@ -52,8 +51,6 @@ impl Columns {
             timestamp: find(TIMESTAMP_COLUMNS)?,
             price: find(PRICE_COLUMNS)?,
             symbol: find(SYMBOL_COLUMNS),
-            size: find(SIZE_COLUMNS),
-            side: find(SIDE_COLUMNS),
         })
     }
 }
@@ -88,8 +85,9 @@ fn load_streaming(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, Sour
     let Some(columns) = Columns::of(&headers) else {
         return Err(missing_columns(path, &headers));
     };
+    let mut symbol = file_symbol(path, &columns, options)?;
 
-    let mut ticks = Vec::new();
+    let mut rows = Vec::new();
     let mut skipped = 0u64;
     for (index, record) in reader.records().enumerate() {
         let record = match record {
@@ -100,15 +98,22 @@ fn load_streaming(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, Sour
                 continue;
             }
         };
-        match row(&record, &columns, options) {
-            Ok(tick) => ticks.push(tick),
-            Err(reason) => {
+        match row(&record, &columns, &mut symbol, options) {
+            Ok(parsed) => rows.push(parsed),
+            Err(RowProblem::Skip(reason)) => {
                 warn!("{}: line {}: {reason}", path.display(), index + 2);
                 skipped += 1;
             }
+            Err(RowProblem::OtherSymbol(found)) => {
+                return Err(symbol_mismatch(path, symbol.as_ref(), &found));
+            }
         }
     }
-    Ok(Loaded { ticks, skipped })
+    Ok(Loaded {
+        rows,
+        symbol,
+        skipped,
+    })
 }
 
 /// Parse a large quote-free file in line-aligned chunks across the pool.
@@ -157,6 +162,7 @@ fn load_chunked_over(
     let Some(columns) = Columns::of(&headers) else {
         return Err(missing_columns(path, &headers));
     };
+    let symbol = file_symbol(path, &columns, options)?;
 
     let body = &bytes[header_end + 1..];
     let mut ranges = Vec::new();
@@ -184,17 +190,43 @@ fn load_chunked_over(
         start = end;
     }
 
-    let parts: Vec<(Vec<Tick>, u64)> = ranges
+    let parts: Vec<Result<Loaded, SourceError>> = ranges
         .par_iter()
-        .map(|&(start, end, line)| parse_chunk(&body[start..end], path, &columns, options, line))
+        .map(|&(start, end, line)| {
+            parse_chunk(
+                &body[start..end],
+                path,
+                &columns,
+                options,
+                symbol.clone(),
+                line,
+            )
+        })
         .collect();
     let mut loaded = Loaded {
-        ticks: Vec::new(),
+        rows: Vec::new(),
+        symbol,
         skipped: 0,
     };
-    for (ticks, skipped) in parts {
-        loaded.ticks.extend(ticks);
-        loaded.skipped += skipped;
+    for part in parts {
+        let part = part?;
+        // The chunks were split by line, so one instrument is still the file's
+        // rule: a chunk that names another instrument fails the read.
+        if let Some(found) = &part.symbol
+            && loaded.symbol.as_ref() != Some(found)
+        {
+            if loaded.symbol.is_none() {
+                loaded.symbol = Some(found.clone());
+            } else {
+                return Err(symbol_mismatch(
+                    path,
+                    loaded.symbol.as_ref(),
+                    found.as_str(),
+                ));
+            }
+        }
+        loaded.rows.extend(part.rows);
+        loaded.skipped += part.skipped;
     }
     Ok(Some(loaded))
 }
@@ -229,13 +261,14 @@ fn parse_chunk(
     path: &Path,
     columns: &Columns,
     options: &FileOptions<'_>,
+    mut symbol: Option<Symbol>,
     first_line: usize,
-) -> (Vec<Tick>, u64) {
+) -> Result<Loaded, SourceError> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .from_reader(text);
-    let mut ticks = Vec::new();
+    let mut rows = Vec::new();
     let mut skipped = 0u64;
     for (index, record) in reader.records().enumerate() {
         let record = match record {
@@ -246,15 +279,46 @@ fn parse_chunk(
                 continue;
             }
         };
-        match row(&record, columns, options) {
-            Ok(tick) => ticks.push(tick),
-            Err(reason) => {
+        match row(&record, columns, &mut symbol, options) {
+            Ok(parsed) => rows.push(parsed),
+            Err(RowProblem::Skip(reason)) => {
                 warn!("{}: line {}: {reason}", path.display(), first_line + index);
                 skipped += 1;
             }
+            Err(RowProblem::OtherSymbol(found)) => {
+                return Err(symbol_mismatch(path, symbol.as_ref(), &found));
+            }
         }
     }
-    (ticks, skipped)
+    Ok(Loaded {
+        rows,
+        symbol,
+        skipped,
+    })
+}
+
+/// The instrument this file's rows belong to before the first row is read.
+///
+/// The `symbol` option names it outright; a file with neither a symbol column
+/// nor the option has no instrument to read, which names the file.
+fn file_symbol(
+    path: &Path,
+    columns: &Columns,
+    options: &FileOptions<'_>,
+) -> Result<Option<Symbol>, SourceError> {
+    let Some(text) = options.symbol else {
+        return if columns.symbol.is_some() {
+            Ok(None)
+        } else {
+            Err(SourceError::file(
+                path.display(),
+                "no symbol column and no `symbol` option",
+            ))
+        };
+    };
+    Symbol::new(text)
+        .map(Some)
+        .map_err(|error| SourceError::invalid_option("symbol", error.to_string()))
 }
 
 /// The error for a header that names no price or timestamp column.
@@ -263,73 +327,46 @@ fn missing_columns(path: &Path, headers: &csv::StringRecord) -> SourceError {
         path.display(),
         format!(
             "no price or timestamp column in header {headers:?}; expected price,timestamp and \
-             optionally symbol,size,side"
+             optionally symbol"
         ),
     )
 }
 
-/// One record as a tick, or why it is not one.
+/// One record as `(nanoseconds, price)`, or why it is not a tick.
 fn row(
     record: &csv::StringRecord,
     columns: &Columns,
+    symbol: &mut Option<Symbol>,
     options: &FileOptions<'_>,
-) -> Result<Tick, String> {
+) -> Result<(i64, Decimal), RowProblem> {
     let field = |index: usize| record.get(index).map(str::trim);
 
     let price: Decimal = field(columns.price)
-        .ok_or("missing price")?
+        .ok_or_else(|| RowProblem::Skip("missing price".to_owned()))?
         .parse()
-        .map_err(|_| "price is not a decimal".to_owned())?;
+        .map_err(|_| RowProblem::Skip("price is not a decimal".to_owned()))?;
+    let price = Price::new(price).map_err(|error| RowProblem::Skip(error.to_string()))?;
     let instant = timestamp(
-        field(columns.timestamp).ok_or("missing timestamp")?,
+        field(columns.timestamp).ok_or_else(|| RowProblem::Skip("missing timestamp".to_owned()))?,
         options.timestamp_unit,
         options.timestamp_unit_explicit,
     )
-    .ok_or("timestamp is not RFC 3339 or an integer in the configured unit")?;
-    let symbol = match columns.symbol {
-        Some(index) => {
-            let text = field(index).ok_or("missing symbol")?;
-            if text.is_empty() {
-                return Err("symbol is empty".to_owned());
-            }
-            Symbol::new(text).map_err(|error| error.to_string())?
-        }
-        None => Symbol::new(
-            options
-                .symbol
-                .ok_or("no symbol column and no `symbol` option")?,
+    .ok_or_else(|| {
+        RowProblem::Skip(
+            "timestamp is not RFC 3339 or an integer in the configured unit".to_owned(),
         )
-        .map_err(|error| error.to_string())?,
-    };
-    let quantity = match columns.size {
-        Some(index) => {
-            field(index)
-                .filter(|text| !text.is_empty())
-                .map_or(Ok(Quantity::zero()), |text| {
-                    text.parse::<Decimal>()
-                        .map_err(|_| "size is not a decimal".to_owned())
-                        .and_then(|quantity| {
-                            Quantity::new(quantity).map_err(|error| error.to_string())
-                        })
-                })?
-        }
-        None => Quantity::zero(),
-    };
-    let parsed_side = match columns.side {
-        Some(index) => match field(index).filter(|text| !text.is_empty()) {
-            None => None,
-            Some(text) => Some(text.parse::<Side>().map_err(|error| error.to_string())?),
-        },
-        None => None,
-    };
-
-    Ok(Tick {
-        symbol,
-        timestamp: instant,
-        price: Price::new(price).map_err(|error| error.to_string())?,
-        size: quantity,
-        side: parsed_side,
-    })
+    })?;
+    if let Some(index) = columns.symbol {
+        let text = field(index).ok_or_else(|| RowProblem::Skip("missing symbol".to_owned()))?;
+        fold_row_symbol(symbol, text)?;
+    }
+    Ok((
+        instant
+            .as_nanosecond()
+            .try_into()
+            .map_err(|_| RowProblem::Skip("timestamp is out of range".to_owned()))?,
+        price.value(),
+    ))
 }
 
 #[cfg(test)]
@@ -370,23 +407,18 @@ mod tests {
         )
         .expect("a readable file");
         assert_eq!(loaded.skipped, 0);
-        assert_eq!(loaded.ticks.len(), 1);
-        let tick = &loaded.ticks[0];
-        assert_eq!(tick.symbol.as_str(), "ES");
-        assert_eq!(tick.price.as_f64(), 100.5);
-        assert_eq!(tick.size.as_f64(), 2.0);
-        assert_eq!(tick.side, Some(Side::Sell));
+        assert_eq!(loaded.rows.len(), 1);
+        assert_eq!(loaded.symbol.as_ref().map(Symbol::as_str), Some("ES"));
+        assert_eq!(loaded.rows[0].1, "100.5".parse::<Decimal>().unwrap());
     }
 
     #[test]
     fn the_optional_columns_fall_back() {
         let loaded = read("optional", "time,price\n1704067200000,100\n", Some("ES"))
             .expect("a readable file");
-        assert_eq!(loaded.ticks.len(), 1);
-        let tick = &loaded.ticks[0];
-        assert_eq!(tick.symbol.as_str(), "ES");
-        assert_eq!(tick.size, Quantity::zero());
-        assert_eq!(tick.side, None);
+        assert_eq!(loaded.rows.len(), 1);
+        assert_eq!(loaded.symbol.as_ref().map(Symbol::as_str), Some("ES"));
+        assert_eq!(loaded.rows[0].0, 1_704_067_200_000_000_000);
     }
 
     #[test]
@@ -398,7 +430,7 @@ mod tests {
             None,
         )
         .expect("a readable file");
-        assert_eq!(loaded.ticks.len(), 2);
+        assert_eq!(loaded.rows.len(), 2);
         assert_eq!(loaded.skipped, 1);
     }
 
@@ -412,11 +444,8 @@ mod tests {
             None,
         )
         .expect("a readable file");
-        assert_eq!(loaded.ticks.len(), 1, "the timestamp column was not used");
-        assert_eq!(
-            loaded.ticks[0].timestamp.to_string(),
-            "2024-01-01T00:00:00Z"
-        );
+        assert_eq!(loaded.rows.len(), 1, "the timestamp column was not used");
+        assert_eq!(loaded.rows[0].0, 1_704_067_200_000_000_000);
     }
 
     #[test]
@@ -435,50 +464,38 @@ mod tests {
 
     #[test]
     fn a_symbol_column_and_a_symbol_option_must_agree() {
-        let loaded = read(
-            "disagree",
+        let error = read(
+            "symbol-agrees",
             "timestamp,price,symbol\n2024-01-01T00:00:00Z,100,ES\n",
             Some("NQ"),
         )
-        .expect("a readable file");
-        // The file read itself cannot check the option; the merge does.
-        assert_eq!(loaded.ticks[0].symbol.as_str(), "ES");
+        .expect_err("one file holds one instrument");
+        assert!(error.to_string().contains("does not match"), "{error}");
     }
 
     #[test]
-    fn bid_and_ask_are_the_same_sides_as_sell_and_buy() {
+    fn a_non_positive_price_is_skipped() {
         let loaded = read(
-            "sides",
-            "timestamp,price,symbol,side\n2024-01-01T00:00:00Z,100,ES,Bid\n2024-01-01T00:00:01Z,\
-             101,ES,Ask\n",
-            None,
+            "positive",
+            "timestamp,price\n2024-01-01T00:00:00Z,0\n2024-01-01T00:00:01Z,100\n",
+            Some("ES"),
         )
         .expect("a readable file");
-        assert_eq!(loaded.skipped, 0);
-        assert_eq!(loaded.ticks[0].side, Some(Side::Buy));
-        assert_eq!(loaded.ticks[1].side, Some(Side::Sell));
+        assert_eq!(loaded.rows.len(), 1);
+        assert_eq!(loaded.skipped, 1);
     }
 
     #[test]
-    fn a_non_positive_price_or_negative_size_is_skipped() {
-        let loaded = read(
-            "values",
-            "timestamp,price,size,symbol\n2024-01-01T00:00:00Z,-1,1,ES\n2024-01-01T00:00:01Z,100,\
-             -2,ES\n2024-01-01T00:00:02Z,0,1,ES\n2024-01-01T00:00:03Z,101,0,ES\n",
-            None,
-        )
-        .expect("a readable file");
-        assert_eq!(loaded.ticks.len(), 1);
-        assert_eq!(loaded.ticks[0].size, Quantity::zero());
-        assert_eq!(loaded.skipped, 3);
-    }
-
-    #[test]
-    fn a_large_quote_free_file_is_split_in_order() {
-        let mut csv = String::from("timestamp,price,symbol\n");
-        for row in 0..4_000_u64 {
-            let nanos = 1_704_067_200_000_000_000 + row * 1_000_000_000;
-            writeln!(csv, "{nanos},{},ES", 100 + row % 7).expect("writing to a String never fails");
+    fn a_large_quote_free_file_reads_the_same_chunked_or_streamed() {
+        let mut text = String::from("timestamp,price,symbol\n");
+        for second in 0..5_000 {
+            writeln!(
+                text,
+                "2024-01-01T00:00:{:02}Z,{},ES",
+                second % 60,
+                100 + second % 7
+            )
+            .expect("a written line");
         }
         let path = std::env::temp_dir().join(format!(
             "tickdata-csv-chunked-{}-{}.csv",
@@ -488,34 +505,28 @@ mod tests {
                 .expect("a clock after the epoch")
                 .as_nanos()
         ));
-        std::fs::write(&path, &csv).expect("a written file");
+        std::fs::write(&path, &text).expect("a written file");
         let options = FileOptions {
             symbol: None,
             timestamp_unit: TimestampUnit::Nanosecond,
-            timestamp_unit_explicit: false,
+            timestamp_unit_explicit: true,
         };
-        let loaded = load_chunked_over(&path, &options, 1)
+        let streaming = load_streaming(&path, &options).expect("a readable file");
+        let chunked = load_chunked_over(&path, &options, 1)
             .expect("a readable file")
-            .expect("the file is eligible for chunking");
-        let streamed = load_streaming(&path, &options).expect("a readable file");
+            .expect("a file worth splitting");
         std::fs::remove_file(&path).expect("a removable temp file");
 
-        assert_eq!(loaded.ticks.len(), 4_000);
-        assert_eq!(loaded.skipped, 0);
-        assert_eq!(loaded.ticks, streamed.ticks);
-        assert_eq!(loaded.skipped, streamed.skipped);
-        assert!(
-            loaded
-                .ticks
-                .windows(2)
-                .all(|pair| pair[0].timestamp <= pair[1].timestamp),
-            "chunks must concatenate in file order"
-        );
+        // The split is line-aligned, so the chunks in order are the file in
+        // order: same rows, same symbol, same count.
+        assert_eq!(chunked.rows, streaming.rows);
+        assert_eq!(chunked.skipped, streaming.skipped);
+        assert_eq!(chunked.symbol.as_ref().map(Symbol::as_str), Some("ES"));
+        assert_eq!(chunked.rows.len(), 5_000);
     }
 
     #[test]
     fn a_quoted_file_stays_on_the_streaming_path() {
-        let csv = "timestamp,price,note\n2024-01-01T00:00:00Z,100,\"a, b\"\n";
         let path = std::env::temp_dir().join(format!(
             "tickdata-csv-quoted-{}-{}.csv",
             std::process::id(),
@@ -524,18 +535,67 @@ mod tests {
                 .expect("a clock after the epoch")
                 .as_nanos()
         ));
-        std::fs::write(&path, csv).expect("a written file");
+        std::fs::write(
+            &path,
+            "timestamp,price,symbol,note\n2024-01-01T00:00:00Z,100,ES,\"a, b\"\n",
+        )
+        .expect("a written file");
         let options = FileOptions {
-            symbol: Some("ES"),
+            symbol: None,
             timestamp_unit: TimestampUnit::Nanosecond,
-            timestamp_unit_explicit: false,
+            timestamp_unit_explicit: true,
         };
         assert!(
             load_chunked_over(&path, &options, 1)
-                .expect("a readable header")
-                .is_none(),
-            "a quoted field must not be split"
+                .expect("a readable file")
+                .is_none()
         );
         std::fs::remove_file(&path).expect("a removable temp file");
+    }
+
+    #[test]
+    fn a_chunked_file_still_rejects_a_second_symbol() {
+        let mut text = String::from("timestamp,price,symbol\n");
+        for second in 0..5_000 {
+            writeln!(
+                text,
+                "2024-01-01T00:00:{:02}Z,100,{}",
+                second % 60,
+                if second == 4_999 { "NQ" } else { "ES" }
+            )
+            .expect("a written line");
+        }
+        let path = std::env::temp_dir().join(format!(
+            "tickdata-csv-second-symbol-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock after the epoch")
+                .as_nanos()
+        ));
+        std::fs::write(&path, &text).expect("a written file");
+        let options = FileOptions {
+            symbol: None,
+            timestamp_unit: TimestampUnit::Nanosecond,
+            timestamp_unit_explicit: true,
+        };
+        let error =
+            load_chunked_over(&path, &options, 1).expect_err("two instruments are not one file");
+        std::fs::remove_file(&path).expect("a removable temp file");
+        assert!(error.to_string().contains("does not match"), "{error}");
+    }
+
+    #[test]
+    fn a_size_and_a_side_column_reach_no_tick() {
+        // Both columns are read and dropped: a tick carries the instant and the
+        // price, so a size a vendor spelled oddly is not a malformed tick.
+        let loaded = read(
+            "size-ignored",
+            "timestamp,price,size,side\n2024-01-01T00:00:00Z,100,not-a-number,sideways\n",
+            Some("ES"),
+        )
+        .expect("a readable file");
+        assert_eq!(loaded.rows.len(), 1);
+        assert_eq!(loaded.skipped, 0);
     }
 }

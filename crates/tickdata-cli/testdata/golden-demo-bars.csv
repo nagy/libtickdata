@@ -1,2 +1,2 @@
 source,symbol,open_time,close_time,open,high,low,close,volume,ticks
-demo,ES,2024-01-01T00:00:00Z,2024-01-01T00:15:00Z,100,149.75,100,149.75,200,200
+demo,ES,2024-01-01T00:00:00Z,2024-01-01T00:15:00Z,100,149.75,100,149.75,0,200

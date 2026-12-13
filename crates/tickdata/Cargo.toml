@@ -27,6 +27,7 @@ parquet.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+rust_decimal_macros.workspace = true
 
 [lints]
 workspace = true
