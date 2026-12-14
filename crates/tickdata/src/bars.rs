@@ -14,14 +14,20 @@
 //! standard rung that tiles it exactly (see [`chain_sub_timeframe`]), then
 //! aggregates that result up.  The output matches a direct tick aggregation, and
 //! one cold load pre-warms the whole divisibility chain in the cache.
+//!
+//! Within one process, bar series are memoized per source and timeframe beside
+//! the tick series, validated by content digest or file stamps.  Concurrent
+//! loads of one series coalesce around a leader that yields to rayon.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use crate::{
     bar::{BarError, OhlcvBar, aggregate, aggregate_bars, aggregate_columns},
     cache,
-    config::{Config, ConfigError},
+    config::{Config, ConfigError, SourceConfig},
     feed,
+    fingerprint::{self, Fingerprint},
+    session, shared_load,
     source::{SourceError, TickSource},
     tick::Timestamp,
     timeframe::{Timeframe, chain_sub_timeframe},
@@ -159,12 +165,6 @@ pub fn load_bars(
         .ok_or_else(|| ConfigError::UnknownSource {
             name: name.to_owned(),
         })?;
-    // The digest is a content hash of every file a source reads, so a run with
-    // the cache switched off must not pay for one; the direct path it takes has
-    // no key to compute.
-    if !cache::cache_enabled() {
-        return load_bars_uncached(config, name, timeframe);
-    }
     // Expand a file kind's globs once: the digest and the read must name the
     // same files.  An expansion failure leaves no list, so the direct path
     // reports it through `build_source`.
@@ -173,13 +173,33 @@ pub fn load_bars(
     } else {
         None
     };
-    let Some(digest) = cache::source_digest_with(name, source, inputs.as_deref()) else {
-        // A file-backed source whose files cannot be hashed has no key, so no
-        // entry can be read or written for it.  The direct path still answers,
-        // and `build_source` reports the real failure.
-        return load_bars_uncached(config, name, timeframe);
+    // The digest is a content hash of every file a source reads, so a run with
+    // the cache switched off must not pay for one; the direct path it takes has
+    // no key to compute.
+    let digest = if cache::cache_enabled() {
+        cache::source_digest_with(name, source, inputs.as_deref())
+    } else {
+        None
     };
-    load_bars_inner(config, name, timeframe, &digest, inputs.as_deref())
+    let Some(digest) = digest else {
+        let identity = source_identity(name, source, inputs.as_deref(), None);
+        return load_bars_direct(
+            config,
+            name,
+            timeframe,
+            inputs.as_deref(),
+            identity.as_ref(),
+        );
+    };
+    let identity = source_identity(name, source, inputs.as_deref(), Some(&digest));
+    load_bars_inner(
+        config,
+        name,
+        timeframe,
+        &digest,
+        inputs.as_deref(),
+        identity.as_ref(),
+    )
 }
 
 /// Load the bars of one configured source, reading and writing no cache.
@@ -199,12 +219,17 @@ pub fn load_bars_uncached(
     // The session memo still applies with the cache off, and it keys on the file
     // list, so a file-backed kind expands its globs here as well.
     let inputs = file_inputs(config, name);
-    let mut source = config.build_source_with_inputs(name, inputs.as_deref(), None)?;
-    let bars = aggregate_source(&mut source, timeframe)?;
-    Ok(BarSeries {
-        bars,
-        skipped: source.skipped(),
-    })
+    let identity = config
+        .sources
+        .get(name)
+        .and_then(|source| source_identity(name, source, inputs.as_deref(), None));
+    load_bars_direct(
+        config,
+        name,
+        timeframe,
+        inputs.as_deref(),
+        identity.as_ref(),
+    )
 }
 
 /// The edges of the cached series: the first bar's open and the last bar's close.
@@ -261,6 +286,117 @@ fn instant(nanos: i64) -> Option<Timestamp> {
     Timestamp::from_nanosecond(i128::from(nanos)).ok()
 }
 
+/// The identity an in-process bar memo uses: content digest or, without one,
+/// the source definition, expanded file list and file stamps.
+#[derive(Debug)]
+struct SourceIdentity {
+    key: Vec<u8>,
+    stamps: Vec<Fingerprint>,
+}
+
+/// The memo identity of one source, when its inputs are known.
+fn source_identity(
+    name: &str,
+    source: &SourceConfig,
+    inputs: Option<&[PathBuf]>,
+    digest: Option<&[u8; 32]>,
+) -> Option<SourceIdentity> {
+    if source.kind == feed::KIND {
+        let files = inputs?;
+        let mut key = Vec::with_capacity(39);
+        if let Some(digest) = digest {
+            key.extend_from_slice(b"digest\0");
+            key.extend_from_slice(digest);
+        } else {
+            key.extend_from_slice(b"paths\0");
+            key.extend_from_slice(&cache::source_path_key(name, source, files));
+        }
+        Some(SourceIdentity {
+            key,
+            stamps: fingerprint::of_paths(files),
+        })
+    } else {
+        let digest = cache::source_digest_with(name, source, None)?;
+        let mut key = Vec::with_capacity(39);
+        key.extend_from_slice(b"source\0");
+        key.extend_from_slice(&digest);
+        Some(SourceIdentity {
+            key,
+            stamps: Vec::new(),
+        })
+    }
+}
+
+/// The gate key for one bar series, separate from any file-parse gate.
+fn bar_gate(identity: &SourceIdentity, timeframe: Timeframe) -> Vec<u8> {
+    let mut gate = Vec::with_capacity(identity.key.len() + 13);
+    gate.extend_from_slice(b"bars\0");
+    gate.extend_from_slice(&identity.key);
+    gate.extend_from_slice(&timeframe.to_nanos().unwrap_or(0).to_le_bytes());
+    gate
+}
+
+/// Return the memoized bar series when it exists, otherwise let one caller
+/// load it while the others yield to rayon and recheck.
+fn memoized_bars(
+    identity: Option<&SourceIdentity>,
+    timeframe: Timeframe,
+    mut load: impl FnMut() -> Result<BarSeries, LoadError>,
+) -> Result<BarSeries, LoadError> {
+    let Some(identity) = identity else {
+        return load();
+    };
+    loop {
+        if let Some((bars, skipped)) = session::get_bars(&identity.key, &identity.stamps, timeframe)
+        {
+            return Ok(BarSeries {
+                bars: (*bars).clone(),
+                skipped,
+            });
+        }
+        let Some(leader) = shared_load::take(bar_gate(identity, timeframe)) else {
+            shared_load::wait_for_leader();
+            continue;
+        };
+        if let Some((bars, skipped)) = session::get_bars(&identity.key, &identity.stamps, timeframe)
+        {
+            drop(leader);
+            return Ok(BarSeries {
+                bars: (*bars).clone(),
+                skipped,
+            });
+        }
+        let result = load();
+        if let Ok(series) = &result {
+            session::put_bars(
+                identity.key.clone(),
+                identity.stamps.clone(),
+                timeframe,
+                Arc::new(series.bars.clone()),
+                series.skipped,
+            );
+        }
+        drop(leader);
+        return result;
+    }
+}
+
+/// Load bars without the store, still using the in-process tick and bar memos.
+fn load_bars_direct(
+    config: &Config,
+    name: &str,
+    timeframe: Timeframe,
+    inputs: Option<&[PathBuf]>,
+    identity: Option<&SourceIdentity>,
+) -> Result<BarSeries, LoadError> {
+    memoized_bars(identity, timeframe, || {
+        let mut source = config.build_source_with_inputs(name, inputs, None)?;
+        let bars = aggregate_source(&mut source, timeframe)?;
+        let skipped = source.skipped();
+        Ok(BarSeries { bars, skipped })
+    })
+}
+
 /// [`load_bars`] with the digest already computed, so one cold load hashes the
 /// source definition once instead of once per rung.
 fn load_bars_inner(
@@ -269,28 +405,31 @@ fn load_bars_inner(
     timeframe: Timeframe,
     digest: &[u8; 32],
     inputs: Option<&[PathBuf]>,
+    identity: Option<&SourceIdentity>,
 ) -> Result<BarSeries, LoadError> {
-    if let Some((bars, skipped)) = cache::try_load(digest, timeframe) {
-        return Ok(BarSeries { bars, skipped });
-    }
-    // A rung only pays when its own entry may hit; with no store it is a second
-    // pass over bars nobody will keep.
-    if cache::cache_store().is_some()
-        && let Some(sub) = chain_sub_timeframe(timeframe)
-    {
-        let chained = load_bars_inner(config, name, sub, digest, inputs)?;
-        let bars = aggregate_bars(chained.bars, timeframe)?;
-        cache::store_cached(digest, timeframe, &bars, chained.skipped);
-        return Ok(BarSeries {
-            bars,
-            skipped: chained.skipped,
-        });
-    }
-    let mut source = config.build_source_with_inputs(name, inputs, Some(digest))?;
-    let bars = aggregate_source(&mut source, timeframe)?;
-    let skipped = source.skipped();
-    cache::store_cached(digest, timeframe, &bars, skipped);
-    Ok(BarSeries { bars, skipped })
+    memoized_bars(identity, timeframe, || {
+        if let Some((bars, skipped)) = cache::try_load(digest, timeframe) {
+            return Ok(BarSeries { bars, skipped });
+        }
+        // A rung only pays when its own entry may hit; with no store it is a second
+        // pass over bars nobody will keep.
+        if cache::cache_store().is_some()
+            && let Some(sub) = chain_sub_timeframe(timeframe)
+        {
+            let chained = load_bars_inner(config, name, sub, digest, inputs, identity)?;
+            let bars = aggregate_bars(chained.bars, timeframe)?;
+            cache::store_cached(digest, timeframe, &bars, chained.skipped);
+            return Ok(BarSeries {
+                bars,
+                skipped: chained.skipped,
+            });
+        }
+        let mut source = config.build_source_with_inputs(name, inputs, Some(digest))?;
+        let bars = aggregate_source(&mut source, timeframe)?;
+        let skipped = source.skipped();
+        cache::store_cached(digest, timeframe, &bars, skipped);
+        Ok(BarSeries { bars, skipped })
+    })
 }
 
 /// Aggregate a source without building a row per tick it already holds.
@@ -456,6 +595,47 @@ mod tests {
             load_bars_uncached(&config, "ticks", Timeframe::Minutes(5)).expect("a loadable source");
         assert_eq!(chained, direct);
         assert_eq!(chained.bars.len(), 2);
+        std::fs::remove_dir_all(&dir).expect("a removable scratch directory");
+    }
+
+    #[test]
+    fn a_bar_memo_entry_is_replaced_when_the_file_changes() {
+        use std::fmt::Write as _;
+
+        let dir = std::env::temp_dir().join(format!("tickdata-bars-memo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a creatable scratch directory");
+        let path = dir.join("ticks.csv");
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
+            path.display()
+        ))
+        .expect("a valid config");
+        let write_rows = |rows: &[(&str, i64)]| {
+            let mut csv = String::from("timestamp,price,symbol\n");
+            for (minute, price) in rows {
+                writeln!(csv, "2024-01-01T00:{minute}:00Z,{price},ES")
+                    .expect("writing to a String never fails");
+            }
+            std::fs::write(&path, csv).expect("a written file");
+        };
+
+        write_rows(&[("00", 100), ("01", 101)]);
+        let first =
+            load_bars_uncached(&config, "ticks", Timeframe::Minutes(1)).expect("a loadable source");
+        let again =
+            load_bars_uncached(&config, "ticks", Timeframe::Minutes(1)).expect("a loadable source");
+        assert_eq!(first, again);
+        assert_eq!(first.bars.len(), 2);
+
+        write_rows(&[("00", 100), ("01", 101), ("02", 102)]);
+        let changed =
+            load_bars_uncached(&config, "ticks", Timeframe::Minutes(1)).expect("a loadable source");
+        assert_eq!(
+            changed.bars.len(),
+            3,
+            "an edited file must not serve stale bars"
+        );
+        assert_eq!(changed.bars[2].close.as_f64(), 102.0);
         std::fs::remove_dir_all(&dir).expect("a removable scratch directory");
     }
 

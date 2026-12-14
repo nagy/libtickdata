@@ -1,10 +1,12 @@
-//! One parsed series per file set, reused across calls in this process.
+//! One parsed series and its bar series per source, reused within a process.
 //!
 //! A series is derived from its files, and a process that asks for two
 //! timeframes of the same source should not read and sort those files twice.
 //! The tick archive (see [`crate::tick_archive`]) answers that across processes;
 //! this memo answers it inside one, and it also covers the case the archive
-//! cannot: a run with the cache switched off still reuses what it parsed.
+//! cannot: a run with the cache switched off still reuses what it parsed.  Bars
+//! are memoized per timeframe for the same reason: a repeated load skips both
+//! decoding the bar archive and re-aggregating the tick columns.
 //!
 //! The memo holds at most [`MAX_SESSIONS`] series, in insertion order, and a
 //! series is dropped by file stamps rather than by time: an entry is served only
@@ -23,13 +25,18 @@
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::{
+    bar::OhlcvBar,
     fingerprint::Fingerprint,
     tick_archive::MappedTicks,
     tick_column::{TickColumns, TickSlice},
+    timeframe::Timeframe,
 };
 
 /// How many parsed series one process keeps.
 const MAX_SESSIONS: usize = 4;
+
+/// How many bar series one process keeps across every source.
+const MAX_BAR_SERIES: usize = 16;
 
 /// Where a series lives: its own columns, or the mapping they were read from.
 #[derive(Debug)]
@@ -113,6 +120,78 @@ pub fn get(key: &[u8], stamps: &[Fingerprint]) -> Option<Arc<Series>> {
         .map(|entry| Arc::clone(&entry.series))
 }
 
+/// One memoized bar series, with the identity it was built for.
+struct BarEntry {
+    key: Vec<u8>,
+    stamps: Vec<Fingerprint>,
+    timeframe: Timeframe,
+    bars: Arc<Vec<OhlcvBar>>,
+    skipped: u64,
+}
+
+/// The parsed bar series of this process, oldest first.
+static BAR_SESSIONS: LazyLock<Mutex<Vec<BarEntry>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// The bars for `key` at `timeframe`, when their files still stamp the way they
+/// did.
+pub fn get_bars(
+    key: &[u8],
+    stamps: &[Fingerprint],
+    timeframe: Timeframe,
+) -> Option<(Arc<Vec<OhlcvBar>>, u64)> {
+    let sessions = BAR_SESSIONS.lock().ok()?;
+    sessions
+        .iter()
+        .rev()
+        .find(|entry| entry.key == key && entry.timeframe == timeframe && entry.stamps == stamps)
+        .map(|entry| (Arc::clone(&entry.bars), entry.skipped))
+}
+
+/// Remember `bars` for `key` at `timeframe`.
+///
+/// The same replacement and pinning rules as the tick series: identical stamps
+/// keep the first result, changed stamps replace it, and a bar series a caller
+/// still holds is not evicted to make room.
+pub fn put_bars(
+    key: Vec<u8>,
+    stamps: Vec<Fingerprint>,
+    timeframe: Timeframe,
+    bars: Arc<Vec<OhlcvBar>>,
+    skipped: u64,
+) {
+    let Ok(mut sessions) = BAR_SESSIONS.lock() else {
+        return;
+    };
+    if let Some(entry) = sessions
+        .iter_mut()
+        .find(|entry| entry.key == key && entry.timeframe == timeframe)
+    {
+        if entry.stamps == stamps {
+            return;
+        }
+        entry.stamps = stamps;
+        entry.bars = bars;
+        entry.skipped = skipped;
+        return;
+    }
+    while sessions.len() >= MAX_BAR_SERIES {
+        let Some(oldest) = sessions
+            .iter()
+            .position(|entry| Arc::strong_count(&entry.bars) == 1)
+        else {
+            break;
+        };
+        sessions.remove(oldest);
+    }
+    sessions.push(BarEntry {
+        key,
+        stamps,
+        timeframe,
+        bars,
+        skipped,
+    });
+}
+
 /// Remember `series` for `key`.
 ///
 /// An entry stored under the same key and the same stamps keeps its series: the
@@ -152,8 +231,8 @@ pub fn put(key: Vec<u8>, stamps: Vec<Fingerprint>, series: Arc<Series>) {
 mod tests {
     use rust_decimal_macros::dec;
 
-    use super::{get, put};
-    use crate::{tick::Symbol, tick_column::TickColumns};
+    use super::{get, get_bars, put, put_bars};
+    use crate::{tick::Symbol, tick_column::TickColumns, timeframe::Timeframe};
 
     fn series() -> std::sync::Arc<super::Series> {
         std::sync::Arc::new(super::Series::columns(
@@ -211,6 +290,46 @@ mod tests {
         }
         let found = get(&key, &[]).expect("the pinned entry stays in the memo");
         assert!(std::sync::Arc::ptr_eq(&found, &pinned));
+    }
+
+    #[test]
+    fn bars_round_trip_per_timeframe_and_replace_on_new_stamps() {
+        use crate::fingerprint::Fingerprint;
+
+        let key = b"bars round trip".to_vec();
+        let bars = std::sync::Arc::new(Vec::new());
+        let before = Fingerprint::Stat {
+            mtime_ns: 1,
+            size: 2,
+        };
+        let after = Fingerprint::Stat {
+            mtime_ns: 1,
+            size: 3,
+        };
+        put_bars(
+            key.clone(),
+            vec![before],
+            Timeframe::Minutes(1),
+            std::sync::Arc::clone(&bars),
+            7,
+        );
+        let (found, skipped) = get_bars(&key, &[before], Timeframe::Minutes(1)).expect("hit");
+        assert!(std::sync::Arc::ptr_eq(&found, &bars));
+        assert_eq!(skipped, 7);
+        assert!(get_bars(&key, &[before], Timeframe::Minutes(5)).is_none());
+
+        let replacement = std::sync::Arc::new(Vec::new());
+        put_bars(
+            key.clone(),
+            vec![after],
+            Timeframe::Minutes(1),
+            std::sync::Arc::clone(&replacement),
+            9,
+        );
+        let (found, skipped) = get_bars(&key, &[after], Timeframe::Minutes(1)).expect("hit");
+        assert!(std::sync::Arc::ptr_eq(&found, &replacement));
+        assert_eq!(skipped, 9);
+        assert!(get_bars(&key, &[before], Timeframe::Minutes(1)).is_none());
     }
 
     #[test]

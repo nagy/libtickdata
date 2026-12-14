@@ -71,10 +71,12 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
   entry is the whole merged series, so every timeframe maps it. A bar entry
   carries its timeframe. Both live in the same store and neither is rooted.
 - The parsed series is memoized per file set for the life of the process
-  (`session.rs`), validated against the files' fingerprints. Never hold that
-  lock across a parse: a worker parked on a lock is a worker the read cannot
-  use. One caller parses a file set while others yield to rayon and recheck the
-  memo, so concurrent reads do not parse the same files twice.
+  (`session.rs`), validated against the files' fingerprints. Bar series are
+  memoized per source and timeframe beside it, keyed by the content digest when
+  one exists and validated by stamps otherwise. Never hold either lock across
+  rayon work: a worker parked on a lock is a worker the read cannot use. One
+  caller parses or aggregates while others yield to rayon and recheck the memo,
+  so concurrent reads do not repeat the same work.
 - Regenerate the golden snapshots instead of hand-editing them; see
   `crates/tickdata-cli/testdata/README.md`.
 - The elisp library stays a library: no modes, no keybindings.

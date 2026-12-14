@@ -116,6 +116,34 @@ pub fn source_digest_with(
     config: &SourceConfig,
     inputs: Option<&[PathBuf]>,
 ) -> Option<[u8; 32]> {
+    let mut hasher = definition_hasher(name, config);
+    match input_digest(config, inputs) {
+        Inputs::None => hasher.update(b"\0inputs:none"),
+        Inputs::Digest(digest) => {
+            hasher.update(b"\0inputs:");
+            hasher.update(digest);
+        }
+        Inputs::Unknown => return None,
+    }
+    Some(hasher.finalize().into())
+}
+
+/// The hash of a source definition and its expanded file list, without reading
+/// the files.  In-process bar memoization uses it when no content digest is
+/// available; file stamps decide whether the entry still holds.
+#[must_use]
+pub(crate) fn source_path_key(name: &str, config: &SourceConfig, files: &[PathBuf]) -> [u8; 32] {
+    let mut hasher = definition_hasher(name, config);
+    hasher.update(b"\0paths:");
+    for file in files {
+        hasher.update(file.as_os_str().as_encoded_bytes());
+        hasher.update([0]);
+    }
+    hasher.finalize().into()
+}
+
+/// Name, kind and option table, the part of a source key that is not its files.
+fn definition_hasher(name: &str, config: &SourceConfig) -> Sha256 {
     let mut hasher = Sha256::new();
     hasher.update(name.as_bytes());
     hasher.update([0]);
@@ -126,15 +154,7 @@ pub fn source_digest_with(
         hasher.update(b"=");
         hasher.update(value.to_string().as_bytes());
     }
-    match input_digest(config, inputs) {
-        Inputs::None => hasher.update(b"\0inputs:none"),
-        Inputs::Digest(digest) => {
-            hasher.update(b"\0inputs:");
-            hasher.update(digest);
-        }
-        Inputs::Unknown => return None,
-    }
-    Some(hasher.finalize().into())
+    hasher
 }
 
 /// The part of a source key its input files contribute.
