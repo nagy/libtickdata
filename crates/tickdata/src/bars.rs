@@ -30,6 +30,7 @@ use crate::{
     session, shared_load,
     source::{SourceError, TickSource},
     tick::Timestamp,
+    tick_column::TickColumns,
     timeframe::{Timeframe, chain_sub_timeframe},
 };
 
@@ -159,47 +160,102 @@ pub fn load_bars(
     name: &str,
     timeframe: Timeframe,
 ) -> Result<BarSeries, LoadError> {
-    let source = config
-        .sources
-        .get(name)
-        .ok_or_else(|| ConfigError::UnknownSource {
-            name: name.to_owned(),
-        })?;
-    // Expand a file kind's globs once: the digest and the read must name the
-    // same files.  An expansion failure leaves no list, so the direct path
-    // reports it through `build_source`.
-    let inputs: Option<Vec<PathBuf>> = if source.kind == feed::KIND {
-        feed::inputs(source).ok()
-    } else {
-        None
-    };
-    // The digest is a content hash of every file a source reads, so a run with
-    // the cache switched off must not pay for one; the direct path it takes has
-    // no key to compute.
-    let digest = if cache::cache_enabled() {
-        cache::source_digest_with(name, source, inputs.as_deref())
-    } else {
-        None
-    };
-    let Some(digest) = digest else {
-        let identity = source_identity(name, source, inputs.as_deref(), None);
-        return load_bars_direct(
-            config,
-            name,
-            timeframe,
-            inputs.as_deref(),
-            identity.as_ref(),
-        );
-    };
-    let identity = source_identity(name, source, inputs.as_deref(), Some(&digest));
-    load_bars_inner(
-        config,
-        name,
-        timeframe,
-        &digest,
-        inputs.as_deref(),
-        identity.as_ref(),
-    )
+    loop {
+        let prepared = prepare(config, name)?;
+        let series = load_prepared(config, name, timeframe, &prepared)?;
+        if prepared.is_current(name) {
+            return Ok(series);
+        }
+    }
+}
+
+/// Load the bars as of `at`: every tick strictly before `at`, and nothing from
+/// `at` on.
+///
+/// Completed buckets are kept unchanged; the bucket the cut lands inside is
+/// rebuilt from the surviving ticks, so its OHLC is exact and no future tick
+/// leaks into it.  A cut exactly at a bucket edge drops that bucket entirely.
+/// The cut is a read-time view of the full series: no per-cut cache entry is
+/// written, and repeated cuts reuse the process' full bar and tick memos.
+///
+/// # Errors
+///
+/// The same failures as [`load_bars`], including a source that cannot supply
+/// the ticks needed to rebuild a straddling bucket.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use tickdata::{Config, Timeframe, Timestamp, load_bars_as_of};
+///
+/// let config = Config::parse(
+///     r#"
+///     [sources.demo]
+///     kind = "demo"
+///     symbol = "ES"
+///     count = 120
+///     interval_ms = 1000
+///     start = "2024-01-01T00:00:00Z"
+///     "#,
+/// )?;
+/// let cut: Timestamp = "2024-01-01T00:00:30Z".parse()?;
+/// let series = load_bars_as_of(&config, "demo", Timeframe::Minutes(1), cut)?;
+/// assert_eq!(series.bars.len(), 1);
+/// assert_eq!(series.bars[0].tick_count, 30);
+/// # Ok(())
+/// # }
+/// ```
+pub fn load_bars_as_of(
+    config: &Config,
+    name: &str,
+    timeframe: Timeframe,
+    at: Timestamp,
+) -> Result<BarSeries, LoadError> {
+    loop {
+        let prepared = prepare(config, name)?;
+        let full = load_prepared(config, name, timeframe, &prepared)?;
+        if !prepared.is_current(name) {
+            continue;
+        }
+        let cut_ns = at.as_nanosecond();
+        let kept = full
+            .bars
+            .partition_point(|bar| bar.ts_open.as_nanosecond() < cut_ns);
+        let mut bars = full.bars[..kept].to_vec();
+        let straddling_open = bars
+            .last()
+            .filter(|bar| bar.ts_close.as_nanosecond() > cut_ns)
+            .map(|bar| bar.ts_open);
+        if let Some(open) = straddling_open {
+            let rebuilt = rebuild_straddling_bar(
+                config,
+                name,
+                timeframe,
+                prepared.inputs.as_deref(),
+                prepared.digest.as_ref(),
+                open,
+                cut_ns,
+            )?;
+            match rebuilt {
+                Some(bar) => {
+                    if let Some(last) = bars.last_mut() {
+                        *last = bar;
+                    }
+                }
+                None => {
+                    bars.pop();
+                }
+            }
+        }
+        if !prepared.is_current(name) {
+            continue;
+        }
+        return Ok(BarSeries {
+            bars,
+            skipped: full.skipped,
+        });
+    }
 }
 
 /// Load the bars of one configured source, reading and writing no cache.
@@ -216,20 +272,13 @@ pub fn load_bars_uncached(
     name: &str,
     timeframe: Timeframe,
 ) -> Result<BarSeries, LoadError> {
-    // The session memo still applies with the cache off, and it keys on the file
-    // list, so a file-backed kind expands its globs here as well.
-    let inputs = file_inputs(config, name);
-    let identity = config
-        .sources
-        .get(name)
-        .and_then(|source| source_identity(name, source, inputs.as_deref(), None));
-    load_bars_direct(
-        config,
-        name,
-        timeframe,
-        inputs.as_deref(),
-        identity.as_ref(),
-    )
+    loop {
+        let prepared = prepare_with_digest(config, name, false)?;
+        let series = load_prepared(config, name, timeframe, &prepared)?;
+        if prepared.is_current(name) {
+            return Ok(series);
+        }
+    }
 }
 
 /// The edges of the cached series: the first bar's open and the last bar's close.
@@ -286,12 +335,180 @@ fn instant(nanos: i64) -> Option<Timestamp> {
     Timestamp::from_nanosecond(i128::from(nanos)).ok()
 }
 
+/// One source's inputs and cache key, expanded once for a full or as-of load.
+struct Prepared<'a> {
+    source: &'a SourceConfig,
+    inputs: Option<Vec<PathBuf>>,
+    digest: Option<[u8; 32]>,
+    identity: Option<SourceIdentity>,
+    stamps: Vec<Fingerprint>,
+}
+
+impl Prepared<'_> {
+    /// Whether the files still describe the snapshot this load started from.
+    fn is_current(&self, name: &str) -> bool {
+        if self.source.kind != feed::KIND {
+            return true;
+        }
+        let Some(files) = self.inputs.as_deref() else {
+            return true;
+        };
+        self.digest.map_or_else(
+            || fingerprint::of_paths(files) == self.stamps,
+            |digest| cache::source_digest_with(name, self.source, Some(files)) == Some(digest),
+        )
+    }
+}
+
+/// Expand a file source's globs once and compute the identity the full and
+/// as-of paths share.
+fn prepare<'a>(config: &'a Config, name: &str) -> Result<Prepared<'a>, LoadError> {
+    prepare_with_digest(config, name, cache::cache_enabled())
+}
+
+/// [`prepare`] with the cache explicitly on or off, so an uncached load still
+/// gets the stable-stamp retry loop without computing a content digest.
+fn prepare_with_digest<'a>(
+    config: &'a Config,
+    name: &str,
+    cache_on: bool,
+) -> Result<Prepared<'a>, LoadError> {
+    let source = config
+        .sources
+        .get(name)
+        .ok_or_else(|| ConfigError::UnknownSource {
+            name: name.to_owned(),
+        })?;
+    // The digest and the read must name the same files.  An expansion failure
+    // leaves no list, so the direct path reports it through `build_source`.
+    let inputs: Option<Vec<PathBuf>> = if source.kind == feed::KIND {
+        feed::inputs(source).ok()
+    } else {
+        None
+    };
+    let (digest, stamps) = if source.kind == feed::KIND {
+        inputs.as_deref().map_or_else(
+            || (None, Vec::new()),
+            |files| loop {
+                let before = fingerprint::of_paths(files);
+                let digest = if cache_on {
+                    cache::source_digest_with(name, source, Some(files))
+                } else {
+                    None
+                };
+                let after = fingerprint::of_paths(files);
+                if before == after {
+                    break (digest, before);
+                }
+            },
+        )
+    } else {
+        let digest = if cache_on {
+            cache::source_digest_with(name, source, None)
+        } else {
+            None
+        };
+        (digest, Vec::new())
+    };
+    let identity = source_identity(name, source, inputs.as_deref(), digest.as_ref());
+    Ok(Prepared {
+        source,
+        inputs,
+        digest,
+        identity,
+        stamps,
+    })
+}
+
+/// Load a prepared source through the cache, or directly when it has no key.
+fn load_prepared(
+    config: &Config,
+    name: &str,
+    timeframe: Timeframe,
+    prepared: &Prepared,
+) -> Result<BarSeries, LoadError> {
+    prepared.digest.as_ref().map_or_else(
+        || {
+            load_bars_direct(
+                config,
+                name,
+                timeframe,
+                prepared.inputs.as_deref(),
+                prepared.identity.as_ref(),
+            )
+        },
+        |digest| {
+            load_bars_inner(
+                config,
+                name,
+                timeframe,
+                digest,
+                prepared.inputs.as_deref(),
+                prepared.identity.as_ref(),
+            )
+        },
+    )
+}
+
+/// Rebuild the one bucket the cut lands inside from its surviving ticks.
+///
+/// A file source slices its mapped columns; any other source is iterated and
+/// its ticks before the cut become columns.  `None` means not one tick of the
+/// bucket printed before the cut, so the bar is dropped.
+fn rebuild_straddling_bar(
+    config: &Config,
+    name: &str,
+    timeframe: Timeframe,
+    inputs: Option<&[PathBuf]>,
+    digest: Option<&[u8; 32]>,
+    open: Timestamp,
+    cut_ns: i128,
+) -> Result<Option<OhlcvBar>, LoadError> {
+    let mut source = config.build_source_with_inputs(name, inputs, digest)?;
+    if let Some(columns) = source.columns() {
+        let open_ns = open.as_nanosecond();
+        let end = columns
+            .timestamps()
+            .partition_point(|ts| i128::from(*ts) < cut_ns);
+        let prefix = columns.prefix(end);
+        let start = prefix
+            .timestamps()
+            .partition_point(|ts| i128::from(*ts) < open_ns);
+        let bars = aggregate_columns(prefix.range(start, prefix.len()), timeframe)?;
+        return Ok(bars.into_iter().find(|bar| bar.ts_open == open));
+    }
+    let open_ns = open.as_nanosecond();
+    let mut ticks = Vec::new();
+    for result in &mut *source {
+        let tick = result?;
+        if tick.timestamp.as_nanosecond() >= cut_ns {
+            break;
+        }
+        if tick.timestamp.as_nanosecond() >= open_ns {
+            ticks.push(tick);
+        }
+    }
+    let columns = TickColumns::from_ticks(ticks).map_err(BarError::Columns)?;
+    let bars = aggregate_columns(columns.as_slice(), timeframe)?;
+    Ok(bars.into_iter().find(|bar| bar.ts_open == open))
+}
+
 /// The identity an in-process bar memo uses: content digest or, without one,
 /// the source definition, expanded file list and file stamps.
 #[derive(Debug)]
 struct SourceIdentity {
     key: Vec<u8>,
-    stamps: Vec<Fingerprint>,
+    files: Option<Vec<PathBuf>>,
+}
+
+impl SourceIdentity {
+    /// The current file stamps, so a waiter that woke after an edit uses the
+    /// new snapshot instead of overwriting it with a stale stamp.
+    fn stamps(&self) -> Vec<Fingerprint> {
+        self.files
+            .as_deref()
+            .map_or_else(Vec::new, fingerprint::of_paths)
+    }
 }
 
 /// The memo identity of one source, when its inputs are known.
@@ -313,26 +530,29 @@ fn source_identity(
         }
         Some(SourceIdentity {
             key,
-            stamps: fingerprint::of_paths(files),
+            files: Some(files.to_vec()),
         })
     } else {
-        let digest = cache::source_digest_with(name, source, None)?;
         let mut key = Vec::with_capacity(39);
-        key.extend_from_slice(b"source\0");
-        key.extend_from_slice(&digest);
-        Some(SourceIdentity {
-            key,
-            stamps: Vec::new(),
-        })
+        if let Some(digest) = digest {
+            key.extend_from_slice(b"digest\0");
+            key.extend_from_slice(digest);
+        } else {
+            let source_digest = cache::source_digest_with(name, source, None)?;
+            key.extend_from_slice(b"source\0");
+            key.extend_from_slice(&source_digest);
+        }
+        Some(SourceIdentity { key, files: None })
     }
 }
 
 /// The gate key for one bar series, separate from any file-parse gate.
 fn bar_gate(identity: &SourceIdentity, timeframe: Timeframe) -> Vec<u8> {
-    let mut gate = Vec::with_capacity(identity.key.len() + 13);
+    let mut gate = Vec::with_capacity(identity.key.len() + 14);
     gate.extend_from_slice(b"bars\0");
     gate.extend_from_slice(&identity.key);
     gate.extend_from_slice(&timeframe.to_nanos().unwrap_or(0).to_le_bytes());
+    gate.push(u8::from(matches!(timeframe, Timeframe::Weeks(_))));
     gate
 }
 
@@ -342,13 +562,14 @@ fn memoized_bars(
     identity: Option<&SourceIdentity>,
     timeframe: Timeframe,
     mut load: impl FnMut() -> Result<BarSeries, LoadError>,
+    current: impl Fn() -> bool,
 ) -> Result<BarSeries, LoadError> {
     let Some(identity) = identity else {
         return load();
     };
     loop {
-        if let Some((bars, skipped)) = session::get_bars(&identity.key, &identity.stamps, timeframe)
-        {
+        let stamps = identity.stamps();
+        if let Some((bars, skipped)) = session::get_bars(&identity.key, &stamps, timeframe) {
             return Ok(BarSeries {
                 bars: (*bars).clone(),
                 skipped,
@@ -358,26 +579,31 @@ fn memoized_bars(
             shared_load::wait_for_leader();
             continue;
         };
-        if let Some((bars, skipped)) = session::get_bars(&identity.key, &identity.stamps, timeframe)
-        {
+        loop {
+            let stamps = identity.stamps();
+            if let Some((bars, skipped)) = session::get_bars(&identity.key, &stamps, timeframe) {
+                drop(leader);
+                return Ok(BarSeries {
+                    bars: (*bars).clone(),
+                    skipped,
+                });
+            }
+            let result = load();
+            if let Ok(series) = &result {
+                if identity.stamps() != stamps || !current() {
+                    continue;
+                }
+                session::put_bars(
+                    identity.key.clone(),
+                    stamps,
+                    timeframe,
+                    Arc::new(series.bars.clone()),
+                    series.skipped,
+                );
+            }
             drop(leader);
-            return Ok(BarSeries {
-                bars: (*bars).clone(),
-                skipped,
-            });
+            return result;
         }
-        let result = load();
-        if let Ok(series) = &result {
-            session::put_bars(
-                identity.key.clone(),
-                identity.stamps.clone(),
-                timeframe,
-                Arc::new(series.bars.clone()),
-                series.skipped,
-            );
-        }
-        drop(leader);
-        return result;
     }
 }
 
@@ -389,12 +615,17 @@ fn load_bars_direct(
     inputs: Option<&[PathBuf]>,
     identity: Option<&SourceIdentity>,
 ) -> Result<BarSeries, LoadError> {
-    memoized_bars(identity, timeframe, || {
-        let mut source = config.build_source_with_inputs(name, inputs, None)?;
-        let bars = aggregate_source(&mut source, timeframe)?;
-        let skipped = source.skipped();
-        Ok(BarSeries { bars, skipped })
-    })
+    memoized_bars(
+        identity,
+        timeframe,
+        || {
+            let mut source = config.build_source_with_inputs(name, inputs, None)?;
+            let bars = aggregate_source(&mut source, timeframe)?;
+            let skipped = source.skipped();
+            Ok(BarSeries { bars, skipped })
+        },
+        || true,
+    )
 }
 
 /// [`load_bars`] with the digest already computed, so one cold load hashes the
@@ -407,29 +638,57 @@ fn load_bars_inner(
     inputs: Option<&[PathBuf]>,
     identity: Option<&SourceIdentity>,
 ) -> Result<BarSeries, LoadError> {
-    memoized_bars(identity, timeframe, || {
-        if let Some((bars, skipped)) = cache::try_load(digest, timeframe) {
-            return Ok(BarSeries { bars, skipped });
-        }
-        // A rung only pays when its own entry may hit; with no store it is a second
-        // pass over bars nobody will keep.
-        if cache::cache_store().is_some()
-            && let Some(sub) = chain_sub_timeframe(timeframe)
-        {
-            let chained = load_bars_inner(config, name, sub, digest, inputs, identity)?;
-            let bars = aggregate_bars(chained.bars, timeframe)?;
-            cache::store_cached(digest, timeframe, &bars, chained.skipped);
-            return Ok(BarSeries {
-                bars,
-                skipped: chained.skipped,
-            });
-        }
-        let mut source = config.build_source_with_inputs(name, inputs, Some(digest))?;
-        let bars = aggregate_source(&mut source, timeframe)?;
-        let skipped = source.skipped();
-        cache::store_cached(digest, timeframe, &bars, skipped);
-        Ok(BarSeries { bars, skipped })
-    })
+    memoized_bars(
+        identity,
+        timeframe,
+        || {
+            if let Some((bars, skipped)) = cache::try_load(digest, timeframe) {
+                return Ok(BarSeries { bars, skipped });
+            }
+            // A rung only pays when its own entry may hit; with no store it is a second
+            // pass over bars nobody will keep.
+            if cache::cache_store().is_some()
+                && let Some(sub) = chain_sub_timeframe(timeframe)
+            {
+                let chained = load_bars_inner(config, name, sub, digest, inputs, identity)?;
+                let bars = aggregate_bars(chained.bars, timeframe)?;
+                if digest_current(config, name, inputs, digest) {
+                    cache::store_cached(digest, timeframe, &bars, chained.skipped);
+                }
+                return Ok(BarSeries {
+                    bars,
+                    skipped: chained.skipped,
+                });
+            }
+            let mut source = config.build_source_with_inputs(name, inputs, Some(digest))?;
+            let bars = aggregate_source(&mut source, timeframe)?;
+            let skipped = source.skipped();
+            if digest_current(config, name, inputs, digest) {
+                cache::store_cached(digest, timeframe, &bars, skipped);
+            }
+            Ok(BarSeries { bars, skipped })
+        },
+        || digest_current(config, name, inputs, digest),
+    )
+}
+
+/// Whether the source still hashes to the digest a cache write would name.
+fn digest_current(
+    config: &Config,
+    name: &str,
+    inputs: Option<&[PathBuf]>,
+    digest: &[u8; 32],
+) -> bool {
+    let Some(source) = config.sources.get(name) else {
+        return false;
+    };
+    if source.kind != feed::KIND {
+        return true;
+    }
+    let Some(files) = inputs else {
+        return false;
+    };
+    cache::source_digest_with(name, source, Some(files)) == Some(*digest)
 }
 
 /// Aggregate a source without building a row per tick it already holds.
@@ -441,18 +700,6 @@ fn aggregate_source(
         return aggregate_columns(columns, timeframe);
     }
     aggregate(&mut **source, timeframe)
-}
-
-/// The files a source reads, when it reads files.
-///
-/// `None` for any other kind, and for a file kind whose patterns do not expand —
-/// building the source then reports the real failure.
-fn file_inputs(config: &Config, name: &str) -> Option<Vec<PathBuf>> {
-    let source = config.sources.get(name)?;
-    if source.kind != feed::KIND {
-        return None;
-    }
-    feed::inputs(source).ok()
 }
 
 #[cfg(test)]
@@ -509,17 +756,22 @@ mod tests {
                 .build()
                 .expect("a built pool"),
         );
-        let series: Vec<_> = (0..8)
-            .map(|_| {
-                let config = config.clone();
-                let pool = std::sync::Arc::clone(&pool);
-                std::thread::spawn(move || {
-                    pool.install(|| {
-                        load_bars_uncached(&config, "ticks", Timeframe::Minutes(1))
-                            .expect("a loadable source")
-                    })
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let config = config.clone();
+            let pool = std::sync::Arc::clone(&pool);
+            let start = std::sync::Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                pool.install(|| {
+                    load_bars_uncached(&config, "ticks", Timeframe::Minutes(1))
+                        .expect("a loadable source")
                 })
-            })
+            }));
+        }
+        let series: Vec<_> = handles
+            .into_iter()
             .map(|handle| handle.join().expect("a finished thread"))
             .collect();
         assert!(series.windows(2).all(|pair| pair[0] == pair[1]));
@@ -637,6 +889,143 @@ mod tests {
         );
         assert_eq!(changed.bars[2].close.as_f64(), 102.0);
         std::fs::remove_dir_all(&dir).expect("a removable scratch directory");
+    }
+
+    #[test]
+    fn as_of_matches_truncated_aggregation_at_every_cut() {
+        use std::fmt::Write as _;
+
+        const BASE: i64 = 1_704_067_200_000_000_000;
+        const MINUTE: i64 = 60_000_000_000;
+        let dir = std::env::temp_dir().join(format!("tickdata-bars-as-of-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a creatable scratch directory");
+        let path = dir.join("ticks.csv");
+        let mut csv = String::from("timestamp,price,symbol\n");
+        let mut rows = Vec::new();
+        for bucket in 0..10i64 {
+            for tick in 0..8i64 {
+                let ts = BASE + bucket * MINUTE + tick * 6_000_000_000;
+                let cents = 10_000 + bucket * 10 + tick * 3;
+                writeln!(csv, "{ts},{}.{:02},ES", cents / 100, cents % 100)
+                    .expect("writing to a String never fails");
+                rows.push((ts, rust_decimal::Decimal::new(cents, 2)));
+            }
+        }
+        writeln!(csv, "{},not-a-price,ES", BASE + 3 * MINUTE + 1_000_000_000)
+            .expect("writing to a String never fails");
+        std::fs::write(&path, csv).expect("a written file");
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
+            path.display()
+        ))
+        .expect("a valid config");
+        let symbol = crate::Symbol::new("ES").expect("a valid symbol");
+        let expected = |cut: i64, timeframe: Timeframe| {
+            let kept: Vec<_> = rows
+                .iter()
+                .copied()
+                .filter(|(ts, _)| i128::from(*ts) < i128::from(cut))
+                .collect();
+            let columns =
+                TickColumns::from_rows(kept, Some(symbol.clone())).expect("representable prices");
+            aggregate_columns(columns.as_slice(), timeframe).expect("aggregatable columns")
+        };
+
+        for timeframe in [
+            Timeframe::Minutes(1),
+            Timeframe::Minutes(5),
+            Timeframe::Minutes(15),
+        ] {
+            for cut in [
+                BASE,
+                BASE + 30_000_000_000,
+                BASE + MINUTE,
+                BASE + MINUTE + 30_000_000_000,
+                BASE + 5 * MINUTE,
+                BASE + 5 * MINUTE + 30_000_000_000,
+                BASE + 10 * MINUTE,
+                BASE + 20 * MINUTE,
+            ] {
+                let at = Timestamp::from_nanosecond(i128::from(cut)).expect("a valid instant");
+                let series =
+                    load_bars_as_of(&config, "ticks", timeframe, at).expect("a loadable source");
+                assert_eq!(
+                    series.bars,
+                    expected(cut, timeframe),
+                    "{timeframe:?} at {cut}"
+                );
+                assert_eq!(series.skipped, 1, "the full read's skip count is kept");
+            }
+        }
+
+        let full = load_bars(&config, "ticks", Timeframe::Minutes(1)).expect("a loadable source");
+        assert_eq!(
+            full.bars.len(),
+            10,
+            "an as-of read does not replace the full series"
+        );
+        std::fs::remove_dir_all(&dir).expect("a removable scratch directory");
+    }
+
+    #[test]
+    fn cached_and_direct_bar_identities_differ_for_non_file_sources() {
+        let config = config();
+        let source = &config.sources["demo"];
+        let digest = cache::source_digest_with("demo", source, None);
+        let direct = source_identity("demo", source, None, None).expect("a demo identity");
+        let cached =
+            source_identity("demo", source, None, digest.as_ref()).expect("a demo identity");
+        assert_ne!(
+            direct.key, cached.key,
+            "a direct load and a chained cached load must not share a memo entry"
+        );
+    }
+
+    #[test]
+    fn weekly_chain_and_as_of_keep_the_monday_anchor() {
+        let config = Config::parse(
+            r#"
+            [sources.demo]
+            kind = "demo"
+            symbol = "ES"
+            count = 800
+            interval_ms = 3600000
+            start = "2024-01-01T00:00:00Z"
+            "#,
+        )
+        .expect("a valid config");
+        let timeframe = Timeframe::Weeks(2);
+        let full_cached = load_bars(&config, "demo", timeframe).expect("a loadable source");
+        let full_direct =
+            load_bars_uncached(&config, "demo", timeframe).expect("a loadable source");
+        assert_eq!(full_cached, full_direct);
+
+        // A week and seven days share a duration but not a bucket grid.
+        let weeks = load_bars(&config, "demo", Timeframe::Weeks(1)).expect("a loadable source");
+        let weeks_direct =
+            load_bars_uncached(&config, "demo", Timeframe::Weeks(1)).expect("a loadable source");
+        assert_eq!(weeks, weeks_direct);
+        let days = load_bars(&config, "demo", Timeframe::Days(7)).expect("a loadable source");
+        let days_direct =
+            load_bars_uncached(&config, "demo", Timeframe::Days(7)).expect("a loadable source");
+        assert_eq!(days, days_direct);
+        assert_ne!(weeks.bars, days.bars);
+
+        let cut: Timestamp = "2024-01-21T12:00:00Z".parse().expect("a valid instant");
+        let mut source = config.build_source("demo").expect("a built source");
+        let mut ticks = Vec::new();
+        for result in &mut *source {
+            let tick = result.expect("a valid tick");
+            if tick.timestamp.as_nanosecond() >= cut.as_nanosecond() {
+                break;
+            }
+            ticks.push(tick);
+        }
+        let columns = TickColumns::from_ticks(ticks).expect("rows fit");
+        let expected =
+            aggregate_columns(columns.as_slice(), timeframe).expect("aggregatable columns");
+        let as_of = load_bars_as_of(&config, "demo", timeframe, cut).expect("a loadable source");
+        assert_eq!(as_of.bars, expected);
     }
 
     #[test]

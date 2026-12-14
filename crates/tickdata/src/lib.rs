@@ -63,7 +63,7 @@ pub use bar::{
 };
 #[doc(inline)]
 pub use bars::{
-    BarSeries, ExtentError, LoadError, bars_extent, bars_extent_result, load_bars,
+    BarSeries, ExtentError, LoadError, bars_extent, bars_extent_result, load_bars, load_bars_as_of,
     load_bars_uncached,
 };
 #[doc(inline)]

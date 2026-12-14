@@ -143,6 +143,12 @@ over aligned buckets: a large timeframe built from smaller cached ones is
 identical to aggregating the ticks directly, which is what lets one load
 pre-warm `1m → 5m → 15m → 1h`.
 
+`load_bars_as_of(&config, source, timeframe, at)` reads the series as it stood
+at an instant: ticks strictly before `at` survive, the bucket straddling the cut
+is rebuilt from them (so it is a forming bar, not a fabricated one), and a cut
+at a bucket edge drops that bucket. The cut is a read-time view; it writes no
+cut-specific cache entry.
+
 ### Cache
 
 A bar series is cached in one Nix store path, addressed by the program id, the
@@ -161,10 +167,11 @@ the vendor files again. The files still decide the content — the entry is keye
 by their digest — and a series that was never cached is parsed once, merged by
 `(timestamp, file index)`, and written as that entry.
 
-Inside one process the parsed series is also memoized per file set, so asking
-for two timeframes in a row does not map it twice, and a run with the cache off
-still reuses what it parsed. The memo is validated against the files' stamps,
-so an edited feed replaces its entry.
+Inside one process the parsed series and its bar series are also memoized per
+source and timeframe, so repeated reads do not map, decode or aggregate the same
+data twice, and a run with the cache off still reuses what it parsed. The memos
+are validated by content digest or file stamps, so an edited feed replaces its
+entries; concurrent cold reads of one key coalesce around one loader.
 
 The store is written through the Nix daemon, so a client that is not in
 `trusted-users` sees one warning and runs uncached. `TICKDATA_DISABLE_CACHE=1`

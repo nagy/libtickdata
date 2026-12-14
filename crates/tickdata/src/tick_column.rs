@@ -417,6 +417,12 @@ impl<'a> TickSlice<'a> {
             symbol: self.symbol,
         }
     }
+
+    /// The first `len` ticks, or the whole slice when `len` exceeds it.
+    #[must_use]
+    pub fn prefix(&self, len: usize) -> Self {
+        self.range(0, len.min(self.len()))
+    }
 }
 
 /// `mantissa` moved from `from` to `to` decimal places, or `None` when that is
@@ -537,11 +543,14 @@ mod tests {
     fn a_slice_range_keeps_the_columns_in_step() {
         let columns = TickColumns::from_rows([(10, dec!(1)), (20, dec!(2)), (30, dec!(3))], None)
             .expect("rows fit");
-        let range = columns.as_slice().range(1, 3);
+        let slice = columns.as_slice();
+        let range = slice.range(1, 3);
         assert_eq!(range.len(), 2);
         assert_eq!(range.timestamp(1), 30);
         assert_eq!(range.mantissa(1), 3);
         assert_eq!(range.partition_point(20), 0);
+        assert_eq!(slice.prefix(2).len(), 2);
+        assert_eq!(slice.prefix(99).len(), 3);
     }
 
     #[test]

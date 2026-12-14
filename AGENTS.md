@@ -61,6 +61,12 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
 - A file source never builds a `Vec<Tick>`: files parse in parallel into
   columns, each is sorted on its own, and the merge folds them by
   `(timestamp, file index)` straight into the series' columns.
+- `load_bars_as_of` is a read-time prefix: keep completed bars, rebuild only the
+  bucket the cut lands inside from surviving ticks, and write no cut-specific
+  cache entry.  A cut at a bucket edge drops that bucket.
+- A chained rung must share its target's bucket anchor: minute rungs are
+  epoch-aligned, weeks open on Monday, so `Weeks(n)` chains through `Weeks(1)`
+  rather than `Minutes(10080)`.
 - Never hold a lock across rayon work. A worker parked on a lock is a worker the
   hash or the aggregation cannot use. Enforced by
   `digest::tests::concurrent_reads_agree`.
@@ -69,7 +75,10 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
   accepts both layouts, and the tick archive's header is read by hand.
 - A tick entry is keyed by the source digest and carries no timeframe; the
   entry is the whole merged series, so every timeframe maps it. A bar entry
-  carries its timeframe. Both live in the same store and neither is rooted.
+  carries its timeframe *and* its bucket anchor: `Weeks(1)` and `Days(7)` are
+  different entries. Both live in the same store and neither is rooted.
+- Never store bytes under a digest the files stopped matching: validate after
+  parsing or aggregating and restart the load on a change.
 - The parsed series is memoized per file set for the life of the process
   (`session.rs`), validated against the files' fingerprints. Bar series are
   memoized per source and timeframe beside it, keyed by the content digest when

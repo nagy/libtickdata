@@ -65,26 +65,29 @@ pub fn content_digest(files: &[PathBuf]) -> Option<[u8; 32]> {
 
 /// [`content_digest`] against one store file, so a test never writes the user's.
 fn digest_with(files: &[PathBuf], store: Option<&Path>) -> Option<[u8; 32]> {
-    let stamps = fingerprint::of_paths(files);
-
-    if let Some(digest) = memo_get(files, &stamps) {
-        return Some(digest);
-    }
-
-    // The lock wraps the store file, never the hash: the hash runs on the rayon
-    // pool, and a worker that parks on a lock another worker's job needs is the
-    // deadlock this crate's aggregation would inherit.  Two threads may hash the
-    // same files here; the last one to write keeps the same answer.
     let key = paths_key(files);
-    if let Some(digest) = store_get(store, &key, &stamps) {
+    loop {
+        let stamps = fingerprint::of_paths(files);
+        if let Some(digest) = memo_get(files, &stamps) {
+            return Some(digest);
+        }
+        // The lock wraps the store file, never the hash: the hash runs on the
+        // rayon pool, and a worker that parks on a lock another worker's job
+        // needs is the deadlock this crate's aggregation would inherit.  Two
+        // threads may hash the same files here; the last one to write keeps the
+        // same answer.
+        if let Some(digest) = store_get(store, &key, &stamps) {
+            memo_put(files, &stamps, digest);
+            return Some(digest);
+        }
+        let digest = hash_files(files)?;
+        if fingerprint::of_paths(files) != stamps {
+            continue;
+        }
+        store_put(store, &key, &stamps, digest);
         memo_put(files, &stamps, digest);
         return Some(digest);
     }
-
-    let digest = hash_files(files)?;
-    store_put(store, &key, &stamps, digest);
-    memo_put(files, &stamps, digest);
-    Some(digest)
 }
 
 /// The key a path list is filed under: a hash of the paths themselves.

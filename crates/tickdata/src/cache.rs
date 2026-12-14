@@ -132,7 +132,7 @@ pub fn source_digest_with(
 /// the files.  In-process bar memoization uses it when no content digest is
 /// available; file stamps decide whether the entry still holds.
 #[must_use]
-pub(crate) fn source_path_key(name: &str, config: &SourceConfig, files: &[PathBuf]) -> [u8; 32] {
+pub fn source_path_key(name: &str, config: &SourceConfig, files: &[PathBuf]) -> [u8; 32] {
     let mut hasher = definition_hasher(name, config);
     hasher.update(b"\0paths:");
     for file in files {
@@ -180,19 +180,21 @@ fn input_digest(config: &SourceConfig, inputs: Option<&[PathBuf]>) -> Inputs {
 }
 
 /// The cache key of one series.
-fn key(digest: &[u8; 32], nanos: i64) -> String {
+fn key(digest: &[u8; 32], timeframe: Timeframe) -> Option<String> {
+    let nanos = timeframe.to_nanos()?;
     let mut hasher = Sha256::new();
     hasher.update(program_id().as_bytes());
     hasher.update(DOMAIN.as_bytes());
     hasher.update(digest);
     hasher.update(nanos.to_le_bytes());
-    hex_digest(&hasher.finalize().into())
+    hasher.update([u8::from(matches!(timeframe, Timeframe::Weeks(_)))]);
+    Some(hex_digest(&hasher.finalize().into()))
 }
 
 /// The unit a series name is rendered in, largest first, with its length in
-/// nanoseconds.
+/// nanoseconds.  Weeks are named by the weekly variant instead, because their
+/// Monday anchor differs from the epoch-aligned days.
 const NAME_UNITS: &[(i64, &str)] = &[
-    (7 * 86_400_000_000_000, "w"),
     (86_400_000_000_000, "d"),
     (3_600_000_000_000, "h"),
     (60_000_000_000, "m"),
@@ -206,7 +208,11 @@ const NAME_UNITS: &[(i64, &str)] = &[
 /// duration names it, which is what keeps one duration on one path: the rungs
 /// `chain_sub_timeframe` hands back are `Minutes(n)`, while a caller asking for
 /// an hour names `Hours(1)`, and both spell `3600 s` the same way here.
-fn series_name(nanos: i64) -> String {
+fn series_name(timeframe: Timeframe) -> String {
+    if let Timeframe::Weeks(count) = timeframe {
+        return format!("tickdata-ohlcv-{count}w");
+    }
+    let nanos = timeframe.to_nanos().unwrap_or(0);
     for &(unit, suffix) in NAME_UNITS {
         if nanos >= unit && nanos % unit == 0 {
             return format!("tickdata-ohlcv-{}{suffix}", nanos / unit);
@@ -217,8 +223,7 @@ fn series_name(nanos: i64) -> String {
 
 /// The store path of one series, or `None` when the timeframe has no duration.
 fn series_path(store: &Store, digest: &[u8; 32], timeframe: Timeframe) -> Option<PathBuf> {
-    let nanos = timeframe.to_nanos()?;
-    Some(store.path(&key(digest, nanos), &series_name(nanos)))
+    Some(store.path(&key(digest, timeframe)?, &series_name(timeframe)))
 }
 
 /// The cache key of one tick series: the program id, the tick domain and the
@@ -430,24 +435,35 @@ mod tests {
 
     #[test]
     fn a_key_names_the_duration_and_the_digest() {
-        const MINUTE: i64 = 60 * 1_000_000_000;
-
         let digest = [7_u8; 32];
-        assert_ne!(key(&digest, MINUTE), key(&digest, 5 * MINUTE));
-        assert_ne!(key(&digest, MINUTE), key(&[8_u8; 32], MINUTE));
-        assert_eq!(key(&digest, MINUTE), key(&digest, MINUTE));
+        assert_ne!(
+            key(&digest, Timeframe::Minutes(1)),
+            key(&digest, Timeframe::Minutes(5))
+        );
+        assert_ne!(
+            key(&digest, Timeframe::Minutes(1)),
+            key(&[8_u8; 32], Timeframe::Minutes(1))
+        );
+        assert_eq!(
+            key(&digest, Timeframe::Minutes(1)),
+            key(&digest, Timeframe::Minutes(1))
+        );
+        assert_ne!(
+            key(&digest, Timeframe::Weeks(1)),
+            key(&digest, Timeframe::Days(7)),
+            "weeks open on Monday, days on the epoch"
+        );
     }
 
     #[test]
     fn a_series_name_is_readable() {
-        const MINUTE: i64 = 60 * 1_000_000_000;
-
-        assert_eq!(series_name(15 * MINUTE), "tickdata-ohlcv-15m");
-        assert_eq!(series_name(60 * MINUTE), "tickdata-ohlcv-1h");
-        assert_eq!(series_name(720 * MINUTE), "tickdata-ohlcv-12h");
-        assert_eq!(series_name(90 * 1_000_000_000), "tickdata-ohlcv-90s");
-        assert_eq!(series_name(1440 * MINUTE), "tickdata-ohlcv-1d");
-        assert_eq!(series_name(10_080 * MINUTE), "tickdata-ohlcv-1w");
+        assert_eq!(series_name(Timeframe::Minutes(15)), "tickdata-ohlcv-15m");
+        assert_eq!(series_name(Timeframe::Hours(1)), "tickdata-ohlcv-1h");
+        assert_eq!(series_name(Timeframe::Minutes(720)), "tickdata-ohlcv-12h");
+        assert_eq!(series_name(Timeframe::Seconds(90)), "tickdata-ohlcv-90s");
+        assert_eq!(series_name(Timeframe::Days(1)), "tickdata-ohlcv-1d");
+        assert_eq!(series_name(Timeframe::Days(7)), "tickdata-ohlcv-7d");
+        assert_eq!(series_name(Timeframe::Weeks(1)), "tickdata-ohlcv-1w");
     }
 
     /// The entries a cold run writes and a later hit reads must be the same
@@ -465,9 +481,10 @@ mod tests {
             series_path(&store, &digest, Timeframe::Days(1)),
             series_path(&store, &digest, Timeframe::Minutes(1440)),
         );
-        assert_eq!(
+        assert_ne!(
             series_path(&store, &digest, Timeframe::Weeks(1)),
             series_path(&store, &digest, Timeframe::Days(7)),
+            "weeks and days with one duration are different bucket grids"
         );
         assert!(series_path(&store, &digest, Timeframe::Seconds(0)).is_none());
     }

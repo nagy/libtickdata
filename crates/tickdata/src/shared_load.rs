@@ -20,7 +20,7 @@ static GATES: LazyLock<Mutex<HashMap<Vec<u8>, Arc<AtomicBool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Wait for another caller's load to publish its result.
-pub(crate) fn wait_for_leader() {
+pub fn wait_for_leader() {
     if rayon::current_thread_index().is_some() {
         rayon::yield_now();
     } else {
@@ -29,13 +29,13 @@ pub(crate) fn wait_for_leader() {
 }
 
 /// The right to run one load, cleared on drop.
-pub(crate) struct Leader {
+pub struct Leader {
     key: Vec<u8>,
     flag: Arc<AtomicBool>,
 }
 
 /// Take the gate for `key`, or `None` when another caller holds it.
-pub(crate) fn take(key: Vec<u8>) -> Option<Leader> {
+pub fn take(key: Vec<u8>) -> Option<Leader> {
     let mut gates = GATES
         .lock()
         .expect("the shared-load gates are never poisoned");
@@ -53,18 +53,16 @@ pub(crate) fn take(key: Vec<u8>) -> Option<Leader> {
 
 impl Drop for Leader {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
         let Ok(mut gates) = GATES.lock() else {
+            self.flag.store(false, Ordering::Release);
             return;
         };
-        // Remove only when no later leader took this same flag between the
-        // store and this lock: a stale removal would let two callers lead at
-        // once.  The map and this guard hold the only two handles on an idle
-        // flag.
+        // Clear and remove under the same lock that `take` uses, so no caller
+        // can acquire this flag between the two steps.
+        self.flag.store(false, Ordering::Release);
         if gates
             .get(&self.key)
             .is_some_and(|flag| Arc::ptr_eq(flag, &self.flag))
-            && Arc::strong_count(&self.flag) == 2
         {
             gates.remove(&self.key);
         }
@@ -97,9 +95,12 @@ mod tests {
     fn an_idle_gate_is_removed() {
         let key = b"an idle gate is removed".to_vec();
         drop(take(key.clone()).expect("the first take wins"));
-        let gates = GATES
-            .lock()
-            .expect("the shared-load gates are never poisoned");
-        assert!(!gates.contains_key(&key));
+        let present = {
+            let gates = GATES
+                .lock()
+                .expect("the shared-load gates are never poisoned");
+            gates.contains_key(&key)
+        };
+        assert!(!present);
     }
 }

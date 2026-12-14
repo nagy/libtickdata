@@ -103,7 +103,7 @@ impl FileSource {
     pub fn from_config(name: &str, config: &SourceConfig) -> Result<Self, SourceError> {
         let options = FileOptions::from_config(config)?;
         let files = inputs(config)?;
-        Self::with_files(name, &options, &files, None)
+        Self::with_files(name, config, &options, &files, None)
     }
 
     /// Read the file set the caller already expanded.
@@ -119,12 +119,13 @@ impl FileSource {
         digest: Option<&[u8; 32]>,
     ) -> Result<Self, SourceError> {
         let options = FileOptions::from_config(config)?;
-        Self::with_files(name, &options, files, digest)
+        Self::with_files(name, config, &options, files, digest)
     }
 
     /// Wrap the series `files` produce.
     fn with_files(
         name: &str,
+        config: &SourceConfig,
         options: &FileOptions<'_>,
         files: &[PathBuf],
         digest: Option<&[u8; 32]>,
@@ -137,7 +138,7 @@ impl FileSource {
         }
         Ok(Self {
             name: name.to_owned(),
-            series: read(options, files, digest)?,
+            series: read(name, config, options, files, digest)?,
             index: 0,
         })
     }
@@ -190,6 +191,8 @@ impl Iterator for FileSource {
 /// stamp comparison is the weaker `(mtime, size)` test.  With the cache off the
 /// memo is the only answer available.
 fn read(
+    name: &str,
+    config: &SourceConfig,
     options: &FileOptions<'_>,
     files: &[PathBuf],
     digest: Option<&[u8; 32]>,
@@ -200,11 +203,13 @@ fn read(
         let stamps = fingerprint::of_paths(files);
         if let Some(mapped) = digest.and_then(cache::try_load_ticks) {
             let series = Arc::new(Series::mapped(mapped));
-            session::put(key.clone(), stamps, Arc::clone(&series));
+            if snapshot_matches(name, config, files, digest, &stamps) {
+                session::put(key, stamps, Arc::clone(&series));
+            }
             return Ok(series);
         }
         if let Some(series) = session::get(&key, &stamps) {
-            return session_hit(series, digest);
+            return Ok(session_hit(name, config, files, digest, &stamps, series));
         }
         let Some(leader) = shared_load::take(gate.clone()) else {
             shared_load::wait_for_leader();
@@ -212,42 +217,78 @@ fn read(
         };
         // The leader may have published while this caller waited: check again
         // before parsing the same bytes a second time.
-        let stamps = fingerprint::of_paths(files);
-        if let Some(mapped) = digest.and_then(cache::try_load_ticks) {
-            let series = Arc::new(Series::mapped(mapped));
-            session::put(key.clone(), stamps, Arc::clone(&series));
+        loop {
+            let stamps = fingerprint::of_paths(files);
+            if let Some(mapped) = digest.and_then(cache::try_load_ticks) {
+                let series = Arc::new(Series::mapped(mapped));
+                if snapshot_matches(name, config, files, digest, &stamps) {
+                    session::put(key, stamps, Arc::clone(&series));
+                }
+                drop(leader);
+                return Ok(series);
+            }
+            if let Some(series) = session::get(&key, &stamps) {
+                let series = session_hit(name, config, files, digest, &stamps, series);
+                drop(leader);
+                return Ok(series);
+            }
+            let (series, current) =
+                parse_and_store(name, config, options, files, digest, &key, stamps)?;
+            if !current && digest.is_none() {
+                continue;
+            }
             drop(leader);
             return Ok(series);
         }
-        if let Some(series) = session::get(&key, &stamps) {
-            let series = session_hit(series, digest)?;
-            drop(leader);
-            return Ok(series);
-        }
-        let result = parse_and_store(options, files, digest, &key, stamps);
-        drop(leader);
-        return result;
     }
+}
+
+/// Whether the files on disk still name the snapshot the caller asked for.
+fn snapshot_matches(
+    name: &str,
+    config: &SourceConfig,
+    files: &[PathBuf],
+    digest: Option<&[u8; 32]>,
+    stamps: &[fingerprint::Fingerprint],
+) -> bool {
+    digest.map_or_else(
+        || fingerprint::of_paths(files) == stamps,
+        |expected| cache::source_digest_with(name, config, Some(files)) == Some(*expected),
+    )
 }
 
 /// A session hit, writing columns the cache-off parse built to the store when
 /// the caller now has a digest.
-fn session_hit(series: Arc<Series>, digest: Option<&[u8; 32]>) -> Result<Arc<Series>, SourceError> {
-    if let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
+fn session_hit(
+    name: &str,
+    config: &SourceConfig,
+    files: &[PathBuf],
+    digest: Option<&[u8; 32]>,
+    stamps: &[fingerprint::Fingerprint],
+    series: Arc<Series>,
+) -> Arc<Series> {
+    if snapshot_matches(name, config, files, digest, stamps)
+        && let (Some(digest), Some(columns)) = (digest, series.own_columns())
+    {
         cache::store_ticks(digest, columns, series.skipped());
     }
-    Ok(series)
+    series
 }
 
 /// Parse the files, then serve the series from its own mapping when possible.
 fn parse_and_store(
+    name: &str,
+    config: &SourceConfig,
     options: &FileOptions<'_>,
     files: &[PathBuf],
     digest: Option<&[u8; 32]>,
     key: &[u8],
     stamps: Vec<fingerprint::Fingerprint>,
-) -> Result<Arc<Series>, SourceError> {
+) -> Result<(Arc<Series>, bool), SourceError> {
     let (columns, skipped) = read_sources(files, options)?;
+    if !snapshot_matches(name, config, files, digest, &stamps) {
+        return Ok((Arc::new(Series::columns(columns, skipped)), false));
+    }
     // Write the series, then serve it from its own mapping: the buffer the parse
     // built drops, and the columns become page cache.
     if let Some(digest) = digest
@@ -256,11 +297,11 @@ fn parse_and_store(
     {
         let series = Arc::new(Series::mapped(mapped));
         session::put(key.to_vec(), stamps, Arc::clone(&series));
-        return Ok(series);
+        return Ok((series, true));
     }
     let series = Arc::new(Series::columns(columns, skipped));
     session::put(key.to_vec(), stamps, Arc::clone(&series));
-    Ok(series)
+    Ok((series, true))
 }
 
 /// The gate key for one file-set parse, separate from any bar-series gate.
@@ -984,19 +1025,21 @@ mod tests {
                 .build()
                 .expect("a built pool"),
         );
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let config = std::sync::Arc::clone(&config);
-                let pool = std::sync::Arc::clone(&pool);
-                std::thread::spawn(move || {
-                    pool.install(|| {
-                        FileSource::from_config("ticks", &config.sources["ticks"])
-                            .expect("a readable file")
-                            .series
-                    })
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let config = std::sync::Arc::clone(&config);
+            let pool = std::sync::Arc::clone(&pool);
+            let start = std::sync::Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                pool.install(|| {
+                    FileSource::from_config("ticks", &config.sources["ticks"])
+                        .expect("a readable file")
+                        .series
                 })
-            })
-            .collect();
+            }));
+        }
         let series: Vec<_> = handles
             .into_iter()
             .map(|handle| handle.join().expect("a finished reader"))

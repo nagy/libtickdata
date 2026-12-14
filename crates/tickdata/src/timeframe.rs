@@ -185,8 +185,9 @@ pub fn timeframe_label(timeframe: Timeframe) -> String {
 /// The largest standard rung strictly below `timeframe` that tiles it exactly.
 ///
 /// `None` when no rung divides the timeframe, in which case the series is
-/// aggregated from ticks directly.  A rung's buckets align with a multiple's
-/// because every rung snaps to the Unix epoch.
+/// aggregated from ticks directly.  A rung's buckets align with a multiple's:
+/// minute rungs snap to the Unix epoch, while a multi-week timeframe chains
+/// through `Weeks(1)` to keep the Monday anchor.
 ///
 /// # Examples
 ///
@@ -202,6 +203,13 @@ pub fn timeframe_label(timeframe: Timeframe) -> String {
 #[must_use]
 pub fn chain_sub_timeframe(timeframe: Timeframe) -> Option<Timeframe> {
     let nanos = timeframe.to_nanos()?;
+    if let Timeframe::Weeks(count) = timeframe
+        && count > 1
+    {
+        // Weekly buckets open on Monday while the minute ladder is epoch-aligned
+        // (Thursday), so a week rung must carry the weekly anchor.
+        return Some(Timeframe::Weeks(1));
+    }
     CHAIN_LADDER_MINUTES.iter().rev().find_map(|&minutes| {
         let rung = i64::from(minutes).checked_mul(60)?.checked_mul(SECOND)?;
         (rung < nanos && nanos % rung == 0).then_some(Timeframe::Minutes(minutes))
@@ -269,6 +277,14 @@ mod tests {
         );
         assert!(chain_sub_timeframe(Timeframe::Minutes(1)).is_none());
         assert!(chain_sub_timeframe(Timeframe::Seconds(90)).is_none());
+        assert_eq!(
+            chain_sub_timeframe(Timeframe::Weeks(2)),
+            Some(Timeframe::Weeks(1))
+        );
+        assert_eq!(
+            chain_sub_timeframe(Timeframe::Weeks(1)).and_then(Timeframe::to_nanos),
+            Some(DAY)
+        );
     }
 
     #[test]
