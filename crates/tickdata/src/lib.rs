@@ -53,6 +53,7 @@ mod digest;
 mod fingerprint;
 mod option;
 mod session;
+mod shared_load;
 mod store;
 mod tick_archive;
 

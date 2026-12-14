@@ -63,6 +63,7 @@ use crate::{
     config::SourceConfig,
     fingerprint, option,
     session::{self, Series},
+    shared_load,
     source::SourceError,
     tick::{Symbol, Tick, Timestamp},
     tick_column::{TickColumns, TickSlice},
@@ -193,21 +194,59 @@ fn read(
     files: &[PathBuf],
     digest: Option<&[u8; 32]>,
 ) -> Result<Arc<Series>, SourceError> {
-    let stamps = fingerprint::of_paths(files);
     let key = session_key(files, options, digest);
-    if let Some(mapped) = digest.and_then(cache::try_load_ticks) {
-        let series = Arc::new(Series::mapped(mapped));
-        session::put(key, stamps, Arc::clone(&series));
-        return Ok(series);
-    }
-    if let Some(series) = session::get(&key, &stamps) {
-        // A series this process parsed while the cache was off has no entry yet;
-        // write what the memo holds so the next process does not read the files.
-        if let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
-            cache::store_ticks(digest, columns, series.skipped());
+    let gate = gate_key(&key);
+    loop {
+        let stamps = fingerprint::of_paths(files);
+        if let Some(mapped) = digest.and_then(cache::try_load_ticks) {
+            let series = Arc::new(Series::mapped(mapped));
+            session::put(key.clone(), stamps, Arc::clone(&series));
+            return Ok(series);
         }
-        return Ok(series);
+        if let Some(series) = session::get(&key, &stamps) {
+            return session_hit(series, digest);
+        }
+        let Some(leader) = shared_load::take(gate.clone()) else {
+            shared_load::wait_for_leader();
+            continue;
+        };
+        // The leader may have published while this caller waited: check again
+        // before parsing the same bytes a second time.
+        let stamps = fingerprint::of_paths(files);
+        if let Some(mapped) = digest.and_then(cache::try_load_ticks) {
+            let series = Arc::new(Series::mapped(mapped));
+            session::put(key.clone(), stamps, Arc::clone(&series));
+            drop(leader);
+            return Ok(series);
+        }
+        if let Some(series) = session::get(&key, &stamps) {
+            let series = session_hit(series, digest)?;
+            drop(leader);
+            return Ok(series);
+        }
+        let result = parse_and_store(options, files, digest, &key, stamps);
+        drop(leader);
+        return result;
     }
+}
+
+/// A session hit, writing columns the cache-off parse built to the store when
+/// the caller now has a digest.
+fn session_hit(series: Arc<Series>, digest: Option<&[u8; 32]>) -> Result<Arc<Series>, SourceError> {
+    if let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
+        cache::store_ticks(digest, columns, series.skipped());
+    }
+    Ok(series)
+}
+
+/// Parse the files, then serve the series from its own mapping when possible.
+fn parse_and_store(
+    options: &FileOptions<'_>,
+    files: &[PathBuf],
+    digest: Option<&[u8; 32]>,
+    key: &[u8],
+    stamps: Vec<fingerprint::Fingerprint>,
+) -> Result<Arc<Series>, SourceError> {
     let (columns, skipped) = read_sources(files, options)?;
     // Write the series, then serve it from its own mapping: the buffer the parse
     // built drops, and the columns become page cache.
@@ -216,12 +255,20 @@ fn read(
         && let Some(mapped) = cache::try_load_ticks(digest)
     {
         let series = Arc::new(Series::mapped(mapped));
-        session::put(key, stamps, Arc::clone(&series));
+        session::put(key.to_vec(), stamps, Arc::clone(&series));
         return Ok(series);
     }
     let series = Arc::new(Series::columns(columns, skipped));
-    session::put(key, stamps, Arc::clone(&series));
+    session::put(key.to_vec(), stamps, Arc::clone(&series));
     Ok(series)
+}
+
+/// The gate key for one file-set parse, separate from any bar-series gate.
+fn gate_key(key: &[u8]) -> Vec<u8> {
+    let mut gate = Vec::with_capacity(key.len() + 6);
+    gate.extend_from_slice(b"parse\0");
+    gate.extend_from_slice(key);
+    gate
 }
 
 /// The memo key of one file set.
@@ -915,6 +962,52 @@ mod tests {
             std::sync::Arc::ptr_eq(&third.series, &fourth.series),
             "the edited series must replace its entry"
         );
+    }
+
+    #[test]
+    fn concurrent_reads_parse_the_file_set_once() {
+        let scratch = Scratch::new("concurrent-session");
+        let path = scratch.write(
+            "ticks.csv",
+            "timestamp,price\n2024-01-01T00:00:00Z,100\n2024-01-01T00:01:00Z,101\n",
+        );
+        let config = std::sync::Arc::new(
+            Config::parse(&format!(
+                "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\nsymbol = \"ES\"\n",
+                path.display()
+            ))
+            .expect("a parseable config"),
+        );
+        let pool = std::sync::Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("a built pool"),
+        );
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let config = std::sync::Arc::clone(&config);
+                let pool = std::sync::Arc::clone(&pool);
+                std::thread::spawn(move || {
+                    pool.install(|| {
+                        FileSource::from_config("ticks", &config.sources["ticks"])
+                            .expect("a readable file")
+                            .series
+                    })
+                })
+            })
+            .collect();
+        let series: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a finished reader"))
+            .collect();
+        assert!(
+            series
+                .windows(2)
+                .all(|pair| std::sync::Arc::ptr_eq(&pair[0], &pair[1])),
+            "waiters must reuse the leader's parsed series"
+        );
+        assert_eq!(series[0].slice().len(), 2);
     }
 
     #[test]

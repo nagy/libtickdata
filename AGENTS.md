@@ -73,7 +73,8 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
 - The parsed series is memoized per file set for the life of the process
   (`session.rs`), validated against the files' fingerprints. Never hold that
   lock across a parse: a worker parked on a lock is a worker the read cannot
-  use, and a race that parses twice keeps the first result.
+  use. One caller parses a file set while others yield to rayon and recheck the
+  memo, so concurrent reads do not parse the same files twice.
 - Regenerate the golden snapshots instead of hand-editing them; see
   `crates/tickdata-cli/testdata/README.md`.
 - The elisp library stays a library: no modes, no keybindings.

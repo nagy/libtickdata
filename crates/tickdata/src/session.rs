@@ -16,9 +16,9 @@
 //! by it instead, and then a changed file is a different key rather than a
 //! stamp comparison.
 //!
-//! The lock is never held across a parse: a race between two threads parses the
-//! series twice and keeps the first result, which is cheaper than making one
-//! worker wait for another's file read.
+//! The lock is never held across a parse: one caller parses a file set while
+//! the others yield to rayon and recheck the memo, so a concurrent read does
+//! not parse the same bytes twice.
 
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -132,8 +132,14 @@ pub fn put(key: Vec<u8>, stamps: Vec<Fingerprint>, series: Arc<Series>) {
         entry.series = series;
         return;
     }
-    if sessions.len() >= MAX_SESSIONS {
-        sessions.remove(0);
+    while sessions.len() >= MAX_SESSIONS {
+        let Some(oldest) = sessions
+            .iter()
+            .position(|entry| Arc::strong_count(&entry.series) == 1)
+        else {
+            break;
+        };
+        sessions.remove(oldest);
     }
     sessions.push(Entry {
         key,
@@ -192,6 +198,19 @@ mod tests {
             get(&key, &[before]).is_none(),
             "the replaced series must not answer for its old stamps"
         );
+    }
+
+    #[test]
+    fn a_pinned_series_is_not_evicted() {
+        let key = b"a pinned series is not evicted".to_vec();
+        let pinned = series();
+        put(key.clone(), Vec::new(), std::sync::Arc::clone(&pinned));
+        for index in 0..8 {
+            let other = format!("pinned eviction filler {index}").into_bytes();
+            put(other, Vec::new(), series());
+        }
+        let found = get(&key, &[]).expect("the pinned entry stays in the memo");
+        assert!(std::sync::Arc::ptr_eq(&found, &pinned));
     }
 
     #[test]
