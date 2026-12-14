@@ -106,10 +106,17 @@
             # The golden fixtures are data the CLI tests read at run time, and
             # crane's cargo filter keeps `*.rs`, manifests and directories only.
             # Handing in a filtered tree is the documented way to keep an asset.
+            # The agent skill stays too, so the CLI package's postInstall can
+            # find `skills/tickdata/SKILL.md` by its repository path.
             cleanSource = false;
             src = lib.cleanSourceWith {
               src = ./.;
-              filter = path: type: craneLib.filterCargoSources path type || lib.hasInfix "/testdata/" path;
+              filter =
+                path: type:
+                craneLib.filterCargoSources path type
+                || lib.hasInfix "/testdata/" path
+                || (type == "directory" && (lib.hasSuffix "/skills" path || lib.hasInfix "/skills/" path))
+                || (type == "regular" && lib.hasInfix "/skills/" path);
             };
             inherit craneLib;
             inherit members;
@@ -123,6 +130,7 @@
             nativeBuildInputs = [
               python
               pkgs.pkg-config
+              pkgs.installAgentSkills
             ];
             buildInputs = [ pkgs.zstd.dev ];
             env = {
@@ -132,7 +140,22 @@
               # have read; the nar hash also moves when the tree is dirty,
               # which the revision alone does not.
               TICKDATA_GIT_REV = self.narHash;
+              # The skill ships from the CLI package only, installed by the
+              # explicit postInstall below; keep the setup hook from scanning
+              # every member's source tree.
+              dontInstallAgentSkills = "1";
             };
+            # The CLI package carries the agent skill under
+            # share/skills/tickdata/tickdata/, so a consumer can link
+            # /share/skills into its agent's skill directory. The hook provides
+            # installSkill; the explicit call sets the base to the command name
+            # instead of the crate name (`tickdata-cli`).
+            postInstall = ''
+              if [ "$pname" = "tickdata-cli" ]; then
+                installSkill skills/tickdata tickdata
+                chmod -R u+w "$out/share/skills/tickdata"
+              fi
+            '';
           };
 
           # The default crane output for a cdylib member is the bare shared
