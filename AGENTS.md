@@ -18,8 +18,8 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
 - `crates/tickdata-py` — pyo3 extension module, built as a wheel by maturin.
 - `crates/tickdata-module` — Emacs dynamic module.
 - `tickdata.el`, `test/` — the Elisp library and its ERT suite.
-- `skills/tickdata/` — the agent skill shipped by the CLI package under
-  `share/skills/tickdata/tickdata/`.
+- `skills/tickdata/` — the agent skill, installed by `installAgentSkills`
+  under `share/skills/<package>/tickdata/`.
 - `flake.nix` — package, checks, dev shells, treefmt, via `nagy/common`.
 
 ## Build and test

@@ -122,7 +122,7 @@
             # The golden fixtures are data the CLI tests read at run time, and
             # crane's cargo filter keeps `*.rs`, manifests and directories only.
             # Handing in a filtered tree is the documented way to keep an asset.
-            # The agent skill stays too, so the CLI package's postInstall can
+            # The agent skill stays too, so the installAgentSkills hook can
             # find `skills/tickdata/SKILL.md` by its repository path.
             cleanSource = false;
             src = lib.cleanSourceWith {
@@ -164,20 +164,9 @@
               # and the wheel env, not passed here: a changing env var would
               # change the dependency derivations on every source edit and force
               # cargo to rebuild the whole graph.
-              # The skill ships from the CLI package only, installed by the
-              # explicit postInstall below; keep the setup hook from scanning
-              # every member's source tree.
-              dontInstallAgentSkills = "1";
             };
-            # The CLI package carries the agent skill under
-            # share/skills/tickdata/tickdata/, so a consumer can link
-            # /share/skills into its agent's skill directory. The hook provides
-            # installSkill; the explicit call sets the base to the command name
-            # instead of the crate name (`tickdata-cli`).
             postInstall = ''
               if [ "$pname" = "tickdata-cli" ]; then
-                installSkill skills/tickdata tickdata
-                chmod -R u+w "$out/share/skills/tickdata"
                 installShellCompletion --cmd tickdata \
                   --bash <($out/bin/tickdata completions bash) \
                   --zsh <($out/bin/tickdata completions zsh)
