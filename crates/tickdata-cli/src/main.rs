@@ -58,9 +58,13 @@ enum Command {
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
 
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = Format::Json)]
-        format: Format,
+        /// Output format; defaults to table on a terminal and csv otherwise.
+        #[arg(long, value_enum, conflicts_with = "json")]
+        format: Option<Format>,
+
+        /// Alias for `--format json`.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Print the cached edges of one bar series without decoding it.
@@ -82,9 +86,13 @@ enum Command {
         )]
         timeframe: String,
 
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = Format::Json)]
-        format: Format,
+        /// Output format; defaults to table on a terminal and csv otherwise.
+        #[arg(long, value_enum, conflicts_with = "json")]
+        format: Option<Format>,
+
+        /// Alias for `--format json`.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Read one bar series from a source and print it.
@@ -106,9 +114,13 @@ enum Command {
         )]
         timeframe: String,
 
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = Format::Json)]
-        format: Format,
+        /// Output format; defaults to table on a terminal and csv otherwise.
+        #[arg(long, value_enum, conflicts_with = "json")]
+        format: Option<Format>,
+
+        /// Alias for `--format json`.
+        #[arg(long)]
+        json: bool,
 
         /// Aggregate from ticks and read and write no cache.
         #[arg(long)]
@@ -235,18 +247,37 @@ fn run() -> Result<(), CliError> {
             source,
             limit,
             format,
-        } => read_ticks(&config, source.as_deref(), limit, format),
+            json,
+        } => read_ticks(
+            &config,
+            source.as_deref(),
+            limit,
+            resolve_format(format, json),
+        ),
         Command::Extent {
             source,
             timeframe,
             format,
-        } => read_extent(&config, source.as_deref(), &timeframe, format),
+            json,
+        } => read_extent(
+            &config,
+            source.as_deref(),
+            &timeframe,
+            resolve_format(format, json),
+        ),
         Command::Bars {
             source,
             timeframe,
             format,
+            json,
             no_cache,
-        } => read_bars(&config, source.as_deref(), &timeframe, format, no_cache),
+        } => read_bars(
+            &config,
+            source.as_deref(),
+            &timeframe,
+            resolve_format(format, json),
+            no_cache,
+        ),
         Command::Config { json } => print_config(&config, json),
         Command::Completions { .. } => unreachable!("handled before configuration loading"),
     }
@@ -270,6 +301,23 @@ fn emit_completions(shell: Shell) -> Result<(), CliError> {
         });
     }
     Ok(())
+}
+
+/// Pick the explicit format, the `--json` alias, or the stdout default.
+fn resolve_format(format: Option<Format>, json: bool) -> Format {
+    if json {
+        Format::Json
+    } else {
+        format.unwrap_or_else(|| default_format(io::stdout().is_terminal()))
+    }
+}
+
+const fn default_format(is_terminal: bool) -> Format {
+    if is_terminal {
+        Format::Table
+    } else {
+        Format::Csv
+    }
 }
 
 fn list_sources(config: &Config, json: bool) -> Result<(), CliError> {
@@ -316,10 +364,20 @@ fn read_ticks(
             Ok(())
         })?,
         Format::Table => {
-            write_table_header(&mut out)?;
+            let mut table = Table::new(
+                &["SOURCE", "SYMBOL", "TIMESTAMP", "PRICE"],
+                &[Align::Left, Align::Left, Align::Left, Align::Right],
+            );
             for_each_tick(source.as_mut(), limit, |tick| {
-                write_table_row(&mut out, &name, tick)
+                table.push(vec![
+                    name.clone(),
+                    tick.symbol.to_string(),
+                    tick.timestamp.to_string(),
+                    tick.price.as_f64().to_string(),
+                ]);
+                Ok(())
             })?;
+            table.write(&mut out)?;
         }
         Format::Csv => {
             writeln!(out, "source,symbol,timestamp,price")?;
@@ -378,8 +436,12 @@ fn read_extent(
             writeln!(out)?;
         }
         Format::Table => {
-            writeln!(out, "SOURCE\tOPEN_TIME\tCLOSE_TIME")?;
-            writeln!(out, "{name}\t{open}\t{close}")?;
+            let mut table = Table::new(
+                &["SOURCE", "OPEN_TIME", "CLOSE_TIME"],
+                &[Align::Left, Align::Left, Align::Left],
+            );
+            table.push(vec![name.clone(), open.to_string(), close.to_string()]);
+            table.write(&mut out)?;
         }
         Format::Csv => {
             writeln!(out, "source,open_time,close_time")?;
@@ -447,25 +509,47 @@ fn read_bars(
             }
         }
         Format::Table => {
-            writeln!(
-                out,
-                "SOURCE\tSYMBOL\tOPEN_TIME\tCLOSE_TIME\tOPEN\tHIGH\tLOW\tCLOSE\tVOLUME\tTICKS"
-            )?;
+            let mut table = Table::new(
+                &[
+                    "SOURCE",
+                    "SYMBOL",
+                    "OPEN_TIME",
+                    "CLOSE_TIME",
+                    "OPEN",
+                    "HIGH",
+                    "LOW",
+                    "CLOSE",
+                    "VOLUME",
+                    "TICKS",
+                ],
+                &[
+                    Align::Left,
+                    Align::Left,
+                    Align::Left,
+                    Align::Left,
+                    Align::Right,
+                    Align::Right,
+                    Align::Right,
+                    Align::Right,
+                    Align::Right,
+                    Align::Right,
+                ],
+            );
             for bar in &bars {
-                writeln!(
-                    out,
-                    "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    bar.symbol.as_str(),
-                    bar.ts_open,
-                    bar.ts_close,
-                    bar.open.value().normalize(),
-                    bar.high.value().normalize(),
-                    bar.low.value().normalize(),
-                    bar.close.value().normalize(),
-                    bar.volume.value().normalize(),
-                    bar.tick_count,
-                )?;
+                table.push(vec![
+                    name.clone(),
+                    bar.symbol.to_string(),
+                    bar.ts_open.to_string(),
+                    bar.ts_close.to_string(),
+                    bar.open.value().normalize().to_string(),
+                    bar.high.value().normalize().to_string(),
+                    bar.low.value().normalize().to_string(),
+                    bar.close.value().normalize().to_string(),
+                    bar.volume.value().normalize().to_string(),
+                    bar.tick_count.to_string(),
+                ]);
             }
+            table.write(&mut out)?;
         }
         Format::Csv => {
             writeln!(
@@ -521,7 +605,7 @@ fn print_config(config: &Config, json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Write ticks one at a time, so a large source never lands in memory.
+/// Stream ticks one at a time; only the table renderer buffers rows to size its columns.
 fn for_each_tick(
     source: &mut dyn TickSource,
     limit: Option<usize>,
@@ -533,20 +617,74 @@ fn for_each_tick(
     Ok(())
 }
 
-fn write_table_header(out: &mut impl Write) -> Result<(), CliError> {
-    writeln!(out, "SOURCE\tSYMBOL\tTIMESTAMP\tPRICE")?;
-    Ok(())
+#[derive(Debug, Clone, Copy)]
+enum Align {
+    Left,
+    Right,
 }
 
-fn write_table_row(out: &mut impl Write, source: &str, tick: &Tick) -> Result<(), CliError> {
-    writeln!(
-        out,
-        "{source}\t{}\t{}\t{}",
-        tick.symbol.as_str(),
-        tick.timestamp,
-        tick.price.as_f64(),
-    )?;
-    Ok(())
+/// A borderless terminal table whose columns are padded to their widest cell.
+struct Table {
+    headers: Vec<&'static str>,
+    aligns: Vec<Align>,
+    rows: Vec<Vec<String>>,
+    widths: Vec<usize>,
+}
+
+impl Table {
+    fn new(headers: &[&'static str], aligns: &[Align]) -> Self {
+        debug_assert_eq!(headers.len(), aligns.len());
+        Self {
+            headers: headers.to_vec(),
+            aligns: aligns.to_vec(),
+            rows: Vec::new(),
+            widths: headers.iter().map(|header| header.len()).collect(),
+        }
+    }
+
+    fn push(&mut self, cells: Vec<String>) {
+        debug_assert_eq!(cells.len(), self.headers.len());
+        for (width, cell) in self.widths.iter_mut().zip(&cells) {
+            *width = (*width).max(cell.chars().count());
+        }
+        self.rows.push(cells);
+    }
+
+    fn write(&self, out: &mut impl Write) -> Result<(), CliError> {
+        self.write_row(out, self.headers.iter().copied())?;
+        for row in &self.rows {
+            self.write_row(out, row.iter().map(String::as_str))?;
+        }
+        Ok(())
+    }
+
+    fn write_row<'a>(
+        &self,
+        out: &mut impl Write,
+        cells: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), CliError> {
+        for (index, (cell, (&width, align))) in cells
+            .into_iter()
+            .zip(self.widths.iter().zip(&self.aligns))
+            .enumerate()
+        {
+            if index > 0 {
+                write!(out, "  ")?;
+            }
+            let padding = width.saturating_sub(cell.chars().count());
+            match align {
+                Align::Left => {
+                    write!(out, "{cell}")?;
+                    if index + 1 < self.headers.len() {
+                        write!(out, "{:padding$}", "")?;
+                    }
+                }
+                Align::Right => write!(out, "{cell:>width$}")?,
+            }
+        }
+        writeln!(out)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -651,5 +789,29 @@ fn report(error: &dyn std::error::Error) {
     while let Some(inner) = cause {
         tracing::error!("  caused by: {inner}");
         cause = inner.source();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_format_follows_the_terminal() {
+        assert!(matches!(default_format(true), Format::Table));
+        assert!(matches!(default_format(false), Format::Csv));
+    }
+
+    #[test]
+    fn table_aligns_headers_and_numbers() {
+        let mut table = Table::new(&["SOURCE", "PRICE"], &[Align::Left, Align::Right]);
+        table.push(vec!["demo".to_owned(), "100.0".to_owned()]);
+        table.push(vec!["es".to_owned(), "99.25".to_owned()]);
+        let mut out = Vec::new();
+        table.write(&mut out).expect("table writes");
+        assert_eq!(
+            String::from_utf8(out).expect("utf-8"),
+            "SOURCE  PRICE\ndemo    100.0\nes      99.25\n"
+        );
     }
 }

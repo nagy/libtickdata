@@ -100,14 +100,16 @@ the lower-cased name, so `TICKDATA_SOURCE_MY_FEED__KIND=demo` creates `my_feed`.
 $ tickdata sources
 demo	demo
 $ tickdata ticks --source demo --limit 2
-{"source":"demo","symbol":"DEMO","timestamp":"2024-01-01T00:00:00Z","price":100.0}
-{"source":"demo","symbol":"DEMO","timestamp":"2024-01-01T00:00:01Z","price":100.25}
+source,symbol,timestamp,price
+demo,DEMO,2024-01-01T00:00:00Z,100
+demo,DEMO,2024-01-01T00:00:01Z,100.25
 $ tickdata config
 ```
 
-`--format table` renders tab-separated columns with a header; `--format csv`
-writes comma-separated rows with one. Diagnostics go to stderr and honour
-`RUST_LOG`; tick data goes to stdout.
+On a terminal, tick, bar and extent output is an aligned table with a header;
+when piped it is CSV. `--format table|csv|json` picks a format explicitly, and
+`--json` is an alias for `--format json`, emitting one JSON object per line.
+Diagnostics go to stderr and honour `RUST_LOG`; tick data goes to stdout.
 
 Shell completions are dynamic: `tickdata completions bash|zsh|fish|powershell|elvish`
 prints the registration script, and the shell calls back into `tickdata` for
@@ -124,7 +126,7 @@ and a unit (`30s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`) or in the label
 form (`M15`, `H1`, `D1`, `W1`).
 
 ```console
-$ tickdata bars --source demo --timeframe 5m
+$ tickdata bars --source demo --timeframe 5m --json
 {"source":"demo","symbol":"DEMO","open_time":"2024-01-01T00:00:00Z", ...}
 ```
 
@@ -136,7 +138,7 @@ computes in `f64` crosses the tick scale once, at eight decimal places.
 The `extent` command reads only the cached edges, without decoding the bars:
 
 ```console
-$ tickdata extent --source demo --timeframe 5m
+$ tickdata extent --source demo --timeframe 5m --json
 {"source":"demo","open_time":"2024-01-01T00:00:00Z","close_time":"2024-01-01T00:05:00Z"}
 ```
 

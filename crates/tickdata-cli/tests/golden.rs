@@ -124,7 +124,10 @@ fn the_demo_source_renders_its_ticks_as_json() {
     // pinned field by field.
     let directory = tempfile::tempdir().expect("a temp dir");
     let config = config(directory.path());
-    let rendered = output(&config, &["ticks", "--source", "demo", "--limit", "3"]);
+    let rendered = output(
+        &config,
+        &["ticks", "--source", "demo", "--limit", "3", "--json"],
+    );
     let lines: Vec<&str> = rendered.lines().collect();
     assert_eq!(lines.len(), 3, "stdout: {rendered}");
 
