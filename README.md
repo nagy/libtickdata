@@ -109,6 +109,14 @@ $ tickdata config
 writes comma-separated rows with one. Diagnostics go to stderr and honour
 `RUST_LOG`; tick data goes to stdout.
 
+Shell completions are dynamic: `tickdata completions bash|zsh|fish|powershell|elvish`
+prints the registration script, and the shell calls back into `tickdata` for
+subcommands, flags, timeframe presets, and configured source names.
+
+```console
+$ eval "$(tickdata completions bash)"
+```
+
 ## Bars
 
 A source's ticks aggregate into OHLCV bars at any timeframe written as a count

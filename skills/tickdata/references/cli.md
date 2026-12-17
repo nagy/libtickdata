@@ -11,6 +11,7 @@ tickdata ticks [--source NAME] [--limit N] [--format json|table|csv]
 tickdata extent [--source NAME] [--timeframe TF] [--format json|table|csv]
 tickdata bars [--source NAME] [--timeframe TF] [--format json|table|csv] [--no-cache]
 tickdata config [--json]
+tickdata completions <bash|zsh|fish|powershell|elvish>
 ```
 
 - `sources` lists source names and kinds. Default output is
@@ -35,9 +36,29 @@ tickdata config [--json]
   `default_source` field. In TOML the selected default appears as a leading
   `# default_source = "name"` comment because the file format has no field for
   it.
+- `completions` prints the dynamic-completion registration script for the named
+  shell. The script calls back into `tickdata` to complete subcommands, flags,
+  timeframe presets, and configured source names.
 
 Default output format for `ticks`, `bars`, and `extent` is `json`. Default
 timeframe is `1m`.
+
+## Shell completions
+
+```bash
+eval "$(tickdata completions bash)"
+```
+
+```zsh
+eval "$(tickdata completions zsh)"
+```
+
+```fish
+tickdata completions fish | source
+```
+
+`powershell` and `elvish` are accepted too. Source-name completion reads the
+standard config lookup (`TICKDATA_CONFIG` or the XDG default).
 
 ## Source selection
 

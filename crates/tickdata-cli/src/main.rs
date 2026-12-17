@@ -4,6 +4,8 @@
 
 #![deny(unsafe_code)]
 
+mod complete;
+
 use std::{
     collections::BTreeMap,
     io::{self, IsTerminal, Write},
@@ -11,7 +13,8 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use tickdata::{
     Config, ConfigError, ExtentError, LoadError, OhlcvBar, SourceConfig, SourceError, Tick,
     TickSource, bars_extent_result, load_bars, load_bars_uncached, parse_timeframe,
@@ -19,6 +22,7 @@ use tickdata::{
 
 #[derive(Debug, Parser)]
 #[command(
+    name = "tickdata",
     version,
     about = "Read ticks from the sources configured in TICKDATA_CONFIG or the XDG config file"
 )]
@@ -43,7 +47,11 @@ enum Command {
     /// Read ticks from one source and print them.
     Ticks {
         /// Source to read; defaults to `TICKDATA_DEFAULT_SOURCE` or the first source.
-        #[arg(long, value_name = "NAME")]
+        #[arg(
+            long,
+            value_name = "NAME",
+            add = clap_complete::ArgValueCompleter::new(complete::source_completer)
+        )]
         source: Option<String>,
 
         /// Stop after this many ticks.
@@ -58,11 +66,20 @@ enum Command {
     /// Print the cached edges of one bar series without decoding it.
     Extent {
         /// Source to read; defaults to `TICKDATA_DEFAULT_SOURCE` or the first source.
-        #[arg(long, value_name = "NAME")]
+        #[arg(
+            long,
+            value_name = "NAME",
+            add = clap_complete::ArgValueCompleter::new(complete::source_completer)
+        )]
         source: Option<String>,
 
         /// Bar timeframe: `30s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`, or `M15`, `H1`, `D1`, `W1`.
-        #[arg(long, default_value = "1m", value_name = "TIMEFRAME")]
+        #[arg(
+            long,
+            default_value = "1m",
+            value_name = "TIMEFRAME",
+            add = clap_complete::ArgValueCompleter::new(complete::timeframe_completer)
+        )]
         timeframe: String,
 
         /// Output format.
@@ -73,11 +90,20 @@ enum Command {
     /// Read one bar series from a source and print it.
     Bars {
         /// Source to read; defaults to `TICKDATA_DEFAULT_SOURCE` or the first source.
-        #[arg(long, value_name = "NAME")]
+        #[arg(
+            long,
+            value_name = "NAME",
+            add = clap_complete::ArgValueCompleter::new(complete::source_completer)
+        )]
         source: Option<String>,
 
         /// Bar timeframe: `30s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`, or `M15`, `H1`, `D1`, `W1`.
-        #[arg(long, default_value = "1m", value_name = "TIMEFRAME")]
+        #[arg(
+            long,
+            default_value = "1m",
+            value_name = "TIMEFRAME",
+            add = clap_complete::ArgValueCompleter::new(complete::timeframe_completer)
+        )]
         timeframe: String,
 
         /// Output format.
@@ -94,6 +120,13 @@ enum Command {
         /// Emit JSON instead of TOML.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Generate shell completions
+    Completions {
+        /// The shell to generate completions for
+        #[arg(value_enum)]
+        shell: Shell,
     },
 }
 
@@ -149,9 +182,19 @@ enum CliError {
     /// TOML encoding failed.
     #[display("cannot encode TOML")]
     Toml(#[from] toml::ser::Error),
+
+    /// Completion script generation failed.
+    #[display("cannot generate shell completions: {message}")]
+    #[from(ignore)]
+    Completion {
+        /// What went wrong.
+        #[error(ignore)]
+        message: String,
+    },
 }
 
 fn main() -> ExitCode {
+    clap_complete::CompleteEnv::with_factory(Cli::command).complete();
     init_tracing();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -181,6 +224,9 @@ fn is_broken_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
 
 fn run() -> Result<(), CliError> {
     let cli = Cli::parse();
+    if let Command::Completions { shell } = &cli.command {
+        return emit_completions(*shell);
+    }
     let config = Config::load_from(cli.config.as_deref())?;
 
     match cli.command {
@@ -202,7 +248,28 @@ fn run() -> Result<(), CliError> {
             no_cache,
         } => read_bars(&config, source.as_deref(), &timeframe, format, no_cache),
         Command::Config { json } => print_config(&config, json),
+        Command::Completions { .. } => unreachable!("handled before configuration loading"),
     }
+}
+
+/// Emit the dynamic-completion registration script for `shell`.
+///
+/// The child process runs the same binary with `COMPLETE` set, which the hook
+/// at the top of `main` answers before tracing or configuration loading.
+fn emit_completions(shell: Shell) -> Result<(), CliError> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tickdata"));
+    let status = std::process::Command::new(&exe)
+        .env("COMPLETE", shell.to_string())
+        .status()
+        .map_err(|error| CliError::Completion {
+            message: format!("cannot run {}: {error}", exe.display()),
+        })?;
+    if !status.success() {
+        return Err(CliError::Completion {
+            message: format!("{} exited with {status}", exe.display()),
+        });
+    }
+    Ok(())
 }
 
 fn list_sources(config: &Config, json: bool) -> Result<(), CliError> {

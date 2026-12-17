@@ -198,6 +198,76 @@ fn table_has_a_header_and_one_row_per_tick() {
     assert!(lines[1].starts_with("demo\tT\t"));
 }
 
+#[test]
+fn completions_emit_a_script_for_tickdata_without_loading_config() {
+    let output = Command::new(env!("CARGO_BIN_EXE_tickdata"))
+        .args(["completions", "bash"])
+        .env("TICKDATA_CONFIG", "/nonexistent/tickdata.toml")
+        .output()
+        .expect("run tickdata");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf-8 output");
+    assert!(
+        stdout.contains("_clap_complete_tickdata"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.contains("tickdata") && line.starts_with("    complete")),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn dynamic_completion_lists_configured_sources_and_timeframes() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let config = directory.path().join("config.toml");
+    fs::write(
+        &config,
+        "[sources.demo]\nkind = \"demo\"\n[sources.es]\nkind = \"demo\"\n",
+    )
+    .expect("write config");
+
+    let source_output = Command::new(env!("CARGO_BIN_EXE_tickdata"))
+        .args(["--", "tickdata", "ticks", "--source", ""])
+        .env("COMPLETE", "bash")
+        .env("_CLAP_COMPLETE_INDEX", "3")
+        .env("TICKDATA_CONFIG", &config)
+        .output()
+        .expect("run tickdata");
+    assert!(
+        source_output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&source_output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&source_output.stdout).trim(),
+        "demo\nes"
+    );
+
+    let timeframe_output = Command::new(env!("CARGO_BIN_EXE_tickdata"))
+        .args(["--", "tickdata", "bars", "--timeframe", "M"])
+        .env("COMPLETE", "bash")
+        .env("_CLAP_COMPLETE_INDEX", "3")
+        .output()
+        .expect("run tickdata");
+    assert!(
+        timeframe_output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&timeframe_output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&timeframe_output.stdout).trim(),
+        "M15"
+    );
+}
+
 /// Run `tickdata` with `arguments` and the given config file.
 fn run(config: &std::path::Path, arguments: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tickdata"))

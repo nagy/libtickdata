@@ -131,6 +131,7 @@
               python
               pkgs.pkg-config
               pkgs.installAgentSkills
+              pkgs.installShellFiles
             ];
             buildInputs = [ pkgs.zstd.dev ];
             env = {
@@ -154,6 +155,9 @@
               if [ "$pname" = "tickdata-cli" ]; then
                 installSkill skills/tickdata tickdata
                 chmod -R u+w "$out/share/skills/tickdata"
+                installShellCompletion --cmd tickdata \
+                  --bash <($out/bin/tickdata completions bash) \
+                  --zsh <($out/bin/tickdata completions zsh)
               fi
             '';
           };
