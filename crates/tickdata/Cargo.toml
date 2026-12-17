@@ -25,6 +25,9 @@ arrow-array.workspace = true
 arrow-schema.workspace = true
 parquet.workspace = true
 
+[build-dependencies]
+sha2.workspace = true
+
 [dev-dependencies]
 serde_json.workspace = true
 rust_decimal_macros.workspace = true

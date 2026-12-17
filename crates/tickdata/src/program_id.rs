@@ -1,16 +1,16 @@
 //! Build-time program identity.
 //!
 //! The build bakes the program id into every cache key, so a program change
-//! invalidates cached bars. The id carries the git revision (from [`GIT_REV`],
-//! injected by `build.rs` or the flake), the build profile, the target
-//! architecture, and a manual epoch.
+//! invalidates cached bars. The id carries the source identity (from
+//! [`GIT_REV`], injected by `build.rs` or the flake), the build profile, the
+//! target architecture, and a manual epoch.
 
 use std::fmt::Write as _;
 
-/// The git revision baked in at build time.
+/// The source identity baked in at build time.
 ///
-/// Set by `build.rs` (git metadata, or `CARGO_PKG_VERSION` when the source is
-/// not in a git repository) or overridden by the flake via
+/// Set by `build.rs` (the git revision for a clean checkout, otherwise a
+/// digest of the library's own sources and lockfile) or overridden via
 /// `TICKDATA_GIT_REV`.
 pub const GIT_REV: &str = env!("TICKDATA_GIT_REV");
 

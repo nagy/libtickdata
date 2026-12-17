@@ -2,11 +2,11 @@
   "nodes": {
     "common": {
       "locked": {
-        "lastModified": 1796946853,
-        "narHash": "sha256-43eBxb0JsE8U9PHFG3eOXINqpCCr0mjewoR0OlhIJ+c=",
+        "lastModified": 1797279541,
+        "narHash": "sha256-Fq2TBYtbHjZ9s54XJCS4VcgAKJ6gzzM7kEQ/QxqC3Co=",
         "owner": "nagy",
         "repo": "common",
-        "rev": "e2c8855930982c5bdf85b80c55d7f435b4459d05",
+        "rev": "b56ed9a3077b2d5fa7270d052f892223cabe2fbc",
         "type": "github"
       },
       "original": {

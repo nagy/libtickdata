@@ -85,11 +85,6 @@
             buildInputs = [ pkgs.zstd.dev ];
             buildAndTestSubdir = "crates/tickdata-py";
             PYO3_PYTHON = "${python}/bin/python3";
-            # The cache keys carry the source this wheel was built from. Without
-            # it build.rs finds no git metadata and every wheel of a version
-            # shares one cache key. The nar hash moves with the content, dirty
-            # or not.
-            TICKDATA_GIT_REV = self.narHash;
             # The Rust checks already run this crate's tests; this derivation
             # only has to produce the wheel.
             doCheck = false;
@@ -120,8 +115,16 @@
             };
             inherit craneLib;
             inherit members;
+            # Workspace checks read cargoToml for the root manifest; pin it to
+            # the flake path instead of a file under the filtered source store,
+            # whose hash moves on every edit and would rebuild the shared dev
+            # dependency derivation even though its dummy source is unchanged.
+            cargoToml = ./Cargo.toml;
             primary = "tickdata-cli";
             bin = "tickdata";
+            # The workspace checks run the suite once in the dev profile; the
+            # package only builds the binary.
+            testInPackage = false;
 
             # pyo3's build script needs an interpreter to determine the ABI;
             # the env hook makes the choice explicit for every member.
@@ -136,11 +139,10 @@
             buildInputs = [ pkgs.zstd.dev ];
             env = {
               PYO3_PYTHON = "${python}/bin/python3";
-              # The cache keys carry the source this build came from. A crane
-              # build has no .git, so the flake supplies what build.rs would
-              # have read; the nar hash also moves when the tree is dirty,
-              # which the revision alone does not.
-              TICKDATA_GIT_REV = self.narHash;
+              # The source identity is hashed by build.rs into the compiled
+              # library, not passed here: a changing env var would change the
+              # dependency derivations on every source edit and force cargo to
+              # rebuild the whole graph.
               # The skill ships from the CLI package only, installed by the
               # explicit postInstall below; keep the setup hook from scanning
               # every member's source tree.
