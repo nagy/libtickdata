@@ -3,17 +3,14 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use sha2::{Digest, Sha256};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=TICKDATA_GIT_REV");
-    // `rerun-if-changed` paths resolve against the package directory, so a bare
-    // `.git/HEAD` names a file that never exists and the script would run once
-    // and keep its first answer across every later commit.  The whole source
-    // tree is watched as well, so an uncommitted edit moves the source digest.
+    // `rerun-if-changed` paths resolve against the package directory; watch the
+    // source tree and inputs so every edit moves the source digest.
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
@@ -21,10 +18,6 @@ fn main() {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let relative = lock.strip_prefix(&manifest).unwrap_or(&lock);
         println!("cargo:rerun-if-changed={}", relative.display());
-    }
-    if let Some(directory) = git_dir() {
-        println!("cargo:rerun-if-changed={}/HEAD", directory.display());
-        println!("cargo:rerun-if-changed={}/refs/heads", directory.display());
     }
 
     // `PROFILE` is set for a build script, not for the crate's own compilation.
@@ -38,56 +31,8 @@ fn main() {
         return;
     }
 
-    let rev = identity();
+    let rev = format!("{}-{}", env!("CARGO_PKG_VERSION"), source_digest());
     println!("cargo:rustc-env=TICKDATA_GIT_REV={rev}");
-}
-
-/// A clean git checkout names its commit; a dirty checkout or a source tree
-/// without `.git` names a digest of the library's own sources, so the cache
-/// key moves with every edit without putting a hash in the Nix environment.
-fn identity() -> String {
-    if let Some(short) = git_rev() {
-        if !git_dirty() {
-            return short;
-        }
-        return format!("{short}+{}", source_digest());
-    }
-    format!("{}-{}", env!("CARGO_PKG_VERSION"), source_digest())
-}
-
-/// The absolute git directory, when the source sits in a work tree.
-fn git_dir() -> Option<PathBuf> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--absolute-git-dir"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let path = String::from_utf8(output.stdout).ok()?;
-    let path = path.trim();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
-
-/// The short HEAD revision.
-fn git_rev() -> Option<String> {
-    let short = String::from_utf8(
-        Command::new("git")
-            .args(["rev-parse", "--short", "HEAD"])
-            .output()
-            .ok()?
-            .stdout,
-    )
-    .ok()?;
-    let short = short.trim().to_string();
-    (!short.is_empty()).then_some(short)
-}
-
-fn git_dirty() -> bool {
-    Command::new("git")
-        .args(["status", "--porcelain"])
-        .output()
-        .is_ok_and(|output| !output.stdout.is_empty())
 }
 
 /// SHA-256 over the crate's sources, manifest, build script and workspace

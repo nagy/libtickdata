@@ -42,7 +42,27 @@
           ...
         }:
         let
-          craneLib = crane.mkLib pkgs;
+          baseCraneLib = crane.mkLib pkgs;
+
+          # The source identity feeds `program_id` and every cache key. Inject it
+          # only on derivations that compile the workspace, never in the shared
+          # `nagy.rust.env`: a changing env var there would change the dependency
+          # derivations on every source edit and force cargo to rebuild the graph.
+          sourceIdentity = self.narHash;
+          withSourceIdentity =
+            drv:
+            drv.overrideAttrs (_: {
+              TICKDATA_GIT_REV = sourceIdentity;
+            });
+          craneLib = baseCraneLib.overrideScope (
+            _final: prev: {
+              buildPackage = args: withSourceIdentity (prev.buildPackage args);
+              cargoClippy = args: withSourceIdentity (prev.cargoClippy args);
+              cargoDoc = args: withSourceIdentity (prev.cargoDoc args);
+              cargoDocTest = args: withSourceIdentity (prev.cargoDocTest args);
+              cargoTest = args: withSourceIdentity (prev.cargoTest args);
+            }
+          );
 
           /**
             Python interpreter the pyo3 crate builds against and the wheel
@@ -85,6 +105,7 @@
             buildInputs = [ pkgs.zstd.dev ];
             buildAndTestSubdir = "crates/tickdata-py";
             PYO3_PYTHON = "${python}/bin/python3";
+            TICKDATA_GIT_REV = sourceIdentity;
             # The Rust checks already run this crate's tests; this derivation
             # only has to produce the wheel.
             doCheck = false;
@@ -139,10 +160,10 @@
             buildInputs = [ pkgs.zstd.dev ];
             env = {
               PYO3_PYTHON = "${python}/bin/python3";
-              # The source identity is hashed by build.rs into the compiled
-              # library, not passed here: a changing env var would change the
-              # dependency derivations on every source edit and force cargo to
-              # rebuild the whole graph.
+              # The source identity is injected by the craneLib wrappers above
+              # and the wheel env, not passed here: a changing env var would
+              # change the dependency derivations on every source edit and force
+              # cargo to rebuild the whole graph.
               # The skill ships from the CLI package only, installed by the
               # explicit postInstall below; keep the setup hook from scanning
               # every member's source tree.

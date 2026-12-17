@@ -9,9 +9,8 @@ use std::fmt::Write as _;
 
 /// The source identity baked in at build time.
 ///
-/// Set by `build.rs` (the git revision for a clean checkout, otherwise a
-/// digest of the library's own sources and lockfile) or overridden via
-/// `TICKDATA_GIT_REV`.
+/// Set by `build.rs` (the package version and a digest of the library's own
+/// sources and lockfile) or overridden via `TICKDATA_GIT_REV`.
 pub const GIT_REV: &str = env!("TICKDATA_GIT_REV");
 
 /// Manual cache epoch.
