@@ -74,8 +74,8 @@ rather than one generic hint:
 | `NoEntry` | No cached entry exists for that source and timeframe |
 
 The CLI error for a miss names the `tickdata bars --source ... --timeframe ...`
-command that populates the entry. The Python and Emacs bindings expose only
-`None`/`nil` on a miss, not the reason.
+command that populates the entry. The Emacs binding exposes only `nil` on a
+miss, not the reason.
 
 ## As-of reads
 
@@ -83,4 +83,4 @@ The Rust library's `load_bars_as_of` returns the series as it stood at an
 instant: ticks strictly before the cut survive, completed bars stay unchanged,
 and the straddling bucket is rebuilt from surviving ticks. A cut at a bucket
 edge drops that bucket. It is a read-time view and writes no cut-specific cache
-entry. It is not exposed by the CLI, Python, or Emacs bindings.
+entry. It is not exposed by the CLI or Emacs binding.

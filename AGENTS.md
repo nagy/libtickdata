@@ -4,8 +4,8 @@
 
 Tick data behind one interface: a configured source kind produces `Tick`s, and
 the crate aggregates them into cached OHLCV bars. Rust 1.95, edition 2024.
-License: AGPL-3.0-or-later. Ships the `tickdata` crate and command, a Python
-extension module, and an Emacs module wrapped by `tickdata.el`.
+License: AGPL-3.0-or-later. Ships the `tickdata` crate and command, and an
+Emacs module wrapped by `tickdata.el`.
 
 ## Layout
 
@@ -17,7 +17,6 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
   archive names.
 - `crates/tickdata-cli` — the `tickdata` command; `testdata/` holds the golden
   snapshots.
-- `crates/tickdata-py` — pyo3 extension module, built as a wheel by maturin.
 - `crates/tickdata-module` — Emacs dynamic module.
 - `tickdata.el`, `test/` — the Elisp library and its ERT suite.
 - `skills/tickdata/` — the agent skill, installed by `installAgentSkills`

@@ -1,16 +1,16 @@
 ---
 name: tickdata
 description: >
-  Use when working with the `tickdata` CLI, its Python extension module, or its
-  Emacs package to read configured tick sources, aggregate OHLCV bars, check
-  cached extents, or configure demo and file-backed feeds.
+  Use when working with the `tickdata` CLI or its Emacs package to read
+  configured tick sources, aggregate OHLCV bars, check cached extents, or
+  configure demo and file-backed feeds.
 ---
 
 # tickdata
 
-`tickdata` turns configured tick sources into ticks and OHLCV bars. The CLI,
-Python module, and Emacs library share one TOML config, one set of `TICKDATA_*`
-environment overrides, and the Nix-store cache.
+`tickdata` turns configured tick sources into ticks and OHLCV bars. The CLI
+and Emacs library share one TOML config, one set of `TICKDATA_*` environment
+overrides, and the Nix-store cache.
 
 ## Core model
 
@@ -45,6 +45,5 @@ tickdata --config ./config.toml config --json
   errors.
 - [Bars and cache](references/cache.md) — bucket rules, cache keys, extents,
   invalidation, and disabling the cache.
-- [Python](references/python.md) — wheel API, object fields, and errors.
 - [Emacs](references/emacs.md) — `tickdata.el` functions, module path, and
   property lists.

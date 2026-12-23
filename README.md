@@ -11,7 +11,6 @@ The repository ships the same core through these paths:
 |---|---|
 | `crates/tickdata` | Rust library: `Tick`, `TickColumns`, `Config`, `TickSource`, OHLCV bars |
 | `crates/tickdata-cli` | `tickdata` command |
-| `crates/tickdata-py` | Python extension module, built as a wheel with maturin |
 | `crates/tickdata-module` | Emacs dynamic module, wrapped by `tickdata.el` |
 | `tickdata.el` | Emacs library, package `tickdata` (no modes, no keybindings) |
 
@@ -187,23 +186,6 @@ The store is written through the Nix daemon, so a client that is not in
 `trusted-users` sees one warning and runs uncached. `TICKDATA_DISABLE_CACHE=1`
 turns the cache off, and `--no-cache` aggregates from ticks for one command.
 
-## Python
-
-```console
-$ nix build .#tickdata-py
-$ python -c 'import tickdata; print(tickdata.ticks("demo", 1))'
-```
-
-`tickdata.ticks(source=None, limit=None, config=None)` returns
-`tickdata.Tick` objects with read-only `symbol`, `timestamp` (RFC 3339) and
-`price` attributes. `tickdata.sources(config=None)` lists names.
-`tickdata.bars(source=None, timeframe="1m", config=None)` returns
-`tickdata.Bar` objects whose `open_time` and `close_time` are RFC 3339 strings
-and whose `open`, `high`, `low`, `close` and `volume` are decimal strings.
-`tickdata.extent(source=None, timeframe="1m", config=None)` returns the
-cached `(open_time, close_time)` strings, or `None` on a miss.
-The wheel is at `result/dist/*.whl`.
-
 ## Emacs
 
 The Elisp library loads the compiled dynamic module on first use:
@@ -236,9 +218,9 @@ the Nix flake, so the Elisp package is `packages.tickdata-emacs`.
 ## Development
 
 ```console
-$ nix develop            # Rust, Python and the formatter
+$ nix develop            # Rust and the formatter
 $ nix develop .#emacs    # Emacs, for Elisp work
-$ nix flake check        # cargo tests, clippy, doctests, wheel import, ERT, lint
+$ nix flake check        # cargo tests, clippy, doctests, ERT, lint
 $ nix fmt                # nixfmt, rustfmt, taplo
 $ nix build              # CLI, also `nix build .#tickdata-cli`
 $ nix build .#tickdata-doc

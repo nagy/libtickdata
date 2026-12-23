@@ -1,5 +1,5 @@
-//! Deterministic demo source, useful for smoke tests and for wiring the CLI,
-//! the Python bindings and the Emacs module before a real feed exists.
+//! Deterministic demo source, useful for smoke tests and for wiring the CLI
+//! and the Emacs module before a real feed exists.
 //!
 //! Options, all optional:
 //!

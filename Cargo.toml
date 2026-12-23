@@ -3,12 +3,11 @@ resolver = "3"
 
 members = ["crates/*"]
 
-# The three bindings are not applications, but keeping them in the default
+# The bindings are not applications, but keeping them in the default
 # selection makes a bare `cargo test` cover the whole deliverable.
 default-members = [
   "crates/tickdata",
   "crates/tickdata-cli",
-  "crates/tickdata-py",
   "crates/tickdata-module",
 ]
 

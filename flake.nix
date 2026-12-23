@@ -64,61 +64,12 @@
             }
           );
 
-          /**
-            Python interpreter the pyo3 crate builds against and the wheel
-            targets. Both sides read it, so a check cannot import a wheel for
-            a different ABI than the one the Rust build assumed.
-          */
-          python = pkgs.python3;
-
           # Manifest paths key the crane outputs; crane itself reads the
           # names, versions and descriptions from these files.
           members = {
             tickdata = ./crates/tickdata/Cargo.toml;
             tickdata-cli = ./crates/tickdata-cli/Cargo.toml;
-            tickdata-py = ./crates/tickdata-py/Cargo.toml;
             tickdata-module = ./crates/tickdata-module/Cargo.toml;
-          };
-
-          # The members inherit the version from the virtual root manifest, so
-          # read it there instead of asking crane for a single member's value.
-          workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-
-          /**
-            The importable wheel. `buildRustPackage` supplies the fetched
-            cargo dependency set that maturin's `--offline` build needs; the
-            crane artifacts cannot be reused because maturin enables the
-            pyo3 `extension-module` feature for this invocation only.
-          */
-          wheel = pkgs.rustPlatform.buildRustPackage {
-            pname = "tickdata";
-            version = workspaceVersion;
-            src = craneLib.cleanCargoSource ./.;
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              outputHashes = {
-                "common-nix-store-0.1.0" = "sha256-645oUmbkLw+BqmJ/8+PUoEtktRxFGUvmnzZaWSqxUQE=";
-              };
-            };
-            nativeBuildInputs = [
-              pkgs.rustPlatform.maturinBuildHook
-              python
-              # `parquet` links the C zstd, whose build script asks pkg-config
-              # for it and gives up when the command is absent.
-              pkgs.pkg-config
-            ];
-            buildInputs = [ pkgs.zstd.dev ];
-            buildAndTestSubdir = "crates/tickdata-py";
-            PYO3_PYTHON = "${python}/bin/python3";
-            TICKDATA_GIT_REV = sourceIdentity;
-            # The Rust checks already run this crate's tests; this derivation
-            # only has to produce the wheel.
-            doCheck = false;
-            installPhase = ''
-              mkdir -p $out/dist
-              cp dist/*.whl $out/dist/
-            '';
-            meta.description = "Python wheel for tickdata";
           };
         in
         {
@@ -152,24 +103,14 @@
             # package only builds the binary.
             testInPackage = false;
 
-            # pyo3's build script needs an interpreter to determine the ABI;
-            # the env hook makes the choice explicit for every member.
             # `parquet` links the C zstd, so the build needs pkg-config and the
             # library it asks for.
             nativeBuildInputs = [
-              python
               pkgs.pkg-config
               pkgs.installAgentSkills
               pkgs.installShellFiles
             ];
             buildInputs = [ pkgs.zstd.dev ];
-            env = {
-              PYO3_PYTHON = "${python}/bin/python3";
-              # The source identity is injected by the craneLib wrappers above
-              # and the wheel env, not passed here: a changing env var would
-              # change the dependency derivations on every source edit and force
-              # cargo to rebuild the whole graph.
-            };
             postInstall = ''
               if [ "$pname" = "tickdata-cli" ]; then
                 installShellCompletion --cmd tickdata \
@@ -178,29 +119,6 @@
               fi
             '';
           };
-
-          # The default crane output for a cdylib member is the bare shared
-          # object. The Python deliverable is the wheel, so replace that one
-          # output and leave the member's checks and docs in place.
-          packages.tickdata-py = lib.mkForce wheel;
-
-          # Importing from the wheel proves the extension module name, which
-          # no cargo test can check.
-          checks.python-import =
-            pkgs.runCommand "tickdata-python-import"
-              {
-                nativeBuildInputs = [
-                  python
-                  pkgs.unzip
-                ];
-                meta.description = "Python wheel import check";
-              }
-              ''
-                mkdir -p $TMPDIR/site
-                unzip -q ${wheel}/dist/*.whl -d $TMPDIR/site
-                PYTHONPATH=$TMPDIR/site ${python}/bin/python3 -c 'import tickdata'
-                touch $out
-              '';
 
           # Both parts define `packages.default`: crane defaults to the primary
           # member, the Emacs part to the package. Name the CLI, so a bare

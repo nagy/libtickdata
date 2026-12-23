@@ -28,8 +28,8 @@
 ;; Library, not a mode.  The package loads a compiled Rust dynamic module and
 ;; returns the configured tick sources, the OHLCV bars they aggregate into, and
 ;; the cached edges of a series, as Lisp data.  Configuration is shared
-;; with the `tickdata' command and the Python bindings: a TOML file plus
-;; TICKDATA_* environment variables.
+;; with the `tickdata' command: a TOML file plus TICKDATA_* environment
+;; variables.
 ;;
 ;; The module is built by the project's Nix flake:
 ;;
