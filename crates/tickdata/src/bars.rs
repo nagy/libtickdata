@@ -21,13 +21,13 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use common_nix_store::{Digest, Fingerprint};
+
 use crate::{
     bar::{BarError, OhlcvBar, aggregate, aggregate_bars, aggregate_columns},
     cache,
     config::{Config, ConfigError, SourceConfig},
-    feed,
-    fingerprint::{self, Fingerprint},
-    session, shared_load,
+    feed, session, shared_load,
     source::{SourceError, TickSource},
     tick::Timestamp,
     tick_column::TickColumns,
@@ -313,7 +313,7 @@ pub fn bars_extent_result(
         return Err(ExtentError::CacheDisabled);
     }
     let source = config.sources.get(name).ok_or(ExtentError::UnknownSource)?;
-    if cache::cache_store().is_none() {
+    if !cache::store_available() {
         return Err(ExtentError::NoStore);
     }
     let inputs = if source.kind == feed::KIND {
@@ -339,7 +339,7 @@ fn instant(nanos: i64) -> Option<Timestamp> {
 struct Prepared<'a> {
     source: &'a SourceConfig,
     inputs: Option<Vec<PathBuf>>,
-    digest: Option<[u8; 32]>,
+    digest: Option<Digest>,
     identity: Option<SourceIdentity>,
     stamps: Vec<Fingerprint>,
 }
@@ -354,7 +354,7 @@ impl Prepared<'_> {
             return true;
         };
         self.digest.map_or_else(
-            || fingerprint::of_paths(files) == self.stamps,
+            || cache::stamps(files) == self.stamps,
             |digest| cache::source_digest_with(name, self.source, Some(files)) == Some(digest),
         )
     }
@@ -390,13 +390,13 @@ fn prepare_with_digest<'a>(
         inputs.as_deref().map_or_else(
             || (None, Vec::new()),
             |files| loop {
-                let before = fingerprint::of_paths(files);
+                let before = cache::stamps(files);
                 let digest = if cache_on {
                     cache::source_digest_with(name, source, Some(files))
                 } else {
                     None
                 };
-                let after = fingerprint::of_paths(files);
+                let after = cache::stamps(files);
                 if before == after {
                     break (digest, before);
                 }
@@ -460,7 +460,7 @@ fn rebuild_straddling_bar(
     name: &str,
     timeframe: Timeframe,
     inputs: Option<&[PathBuf]>,
-    digest: Option<&[u8; 32]>,
+    digest: Option<&Digest>,
     open: Timestamp,
     cut_ns: i128,
 ) -> Result<Option<OhlcvBar>, LoadError> {
@@ -505,9 +505,7 @@ impl SourceIdentity {
     /// The current file stamps, so a waiter that woke after an edit uses the
     /// new snapshot instead of overwriting it with a stale stamp.
     fn stamps(&self) -> Vec<Fingerprint> {
-        self.files
-            .as_deref()
-            .map_or_else(Vec::new, fingerprint::of_paths)
+        self.files.as_deref().map_or_else(Vec::new, cache::stamps)
     }
 }
 
@@ -516,17 +514,17 @@ fn source_identity(
     name: &str,
     source: &SourceConfig,
     inputs: Option<&[PathBuf]>,
-    digest: Option<&[u8; 32]>,
+    digest: Option<&Digest>,
 ) -> Option<SourceIdentity> {
     if source.kind == feed::KIND {
         let files = inputs?;
         let mut key = Vec::with_capacity(39);
         if let Some(digest) = digest {
             key.extend_from_slice(b"digest\0");
-            key.extend_from_slice(digest);
+            key.extend_from_slice(digest.as_bytes());
         } else {
             key.extend_from_slice(b"paths\0");
-            key.extend_from_slice(&cache::source_path_key(name, source, files));
+            key.extend_from_slice(cache::source_path_key(name, source, files).as_bytes());
         }
         Some(SourceIdentity {
             key,
@@ -536,11 +534,11 @@ fn source_identity(
         let mut key = Vec::with_capacity(39);
         if let Some(digest) = digest {
             key.extend_from_slice(b"digest\0");
-            key.extend_from_slice(digest);
+            key.extend_from_slice(digest.as_bytes());
         } else {
             let source_digest = cache::source_digest_with(name, source, None)?;
             key.extend_from_slice(b"source\0");
-            key.extend_from_slice(&source_digest);
+            key.extend_from_slice(source_digest.as_bytes());
         }
         Some(SourceIdentity { key, files: None })
     }
@@ -634,7 +632,7 @@ fn load_bars_inner(
     config: &Config,
     name: &str,
     timeframe: Timeframe,
-    digest: &[u8; 32],
+    digest: &Digest,
     inputs: Option<&[PathBuf]>,
     identity: Option<&SourceIdentity>,
 ) -> Result<BarSeries, LoadError> {
@@ -647,7 +645,7 @@ fn load_bars_inner(
             }
             // A rung only pays when its own entry may hit; with no store it is a second
             // pass over bars nobody will keep.
-            if cache::cache_store().is_some()
+            if cache::store_available()
                 && let Some(sub) = chain_sub_timeframe(timeframe)
             {
                 let chained = load_bars_inner(config, name, sub, digest, inputs, identity)?;
@@ -677,7 +675,7 @@ fn digest_current(
     config: &Config,
     name: &str,
     inputs: Option<&[PathBuf]>,
-    digest: &[u8; 32],
+    digest: &Digest,
 ) -> bool {
     let Some(source) = config.sources.get(name) else {
         return false;

@@ -53,6 +53,7 @@ use std::{
     sync::{Arc, Once},
 };
 
+use common_nix_store::{Digest, Fingerprint};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rayon::prelude::*;
 use rust_decimal::Decimal;
@@ -61,7 +62,7 @@ use tracing::warn;
 use crate::{
     TickSource, cache,
     config::SourceConfig,
-    fingerprint, option,
+    option,
     session::{self, Series},
     shared_load,
     source::SourceError,
@@ -116,7 +117,7 @@ impl FileSource {
         name: &str,
         config: &SourceConfig,
         files: &[PathBuf],
-        digest: Option<&[u8; 32]>,
+        digest: Option<&Digest>,
     ) -> Result<Self, SourceError> {
         let options = FileOptions::from_config(config)?;
         Self::with_files(name, config, &options, files, digest)
@@ -128,7 +129,7 @@ impl FileSource {
         config: &SourceConfig,
         options: &FileOptions<'_>,
         files: &[PathBuf],
-        digest: Option<&[u8; 32]>,
+        digest: Option<&Digest>,
     ) -> Result<Self, SourceError> {
         if files.is_empty() {
             return Err(SourceError::invalid_option(
@@ -195,12 +196,12 @@ fn read(
     config: &SourceConfig,
     options: &FileOptions<'_>,
     files: &[PathBuf],
-    digest: Option<&[u8; 32]>,
+    digest: Option<&Digest>,
 ) -> Result<Arc<Series>, SourceError> {
     let key = session_key(files, options, digest);
     let gate = gate_key(&key);
     loop {
-        let stamps = fingerprint::of_paths(files);
+        let stamps = cache::stamps(files);
         if let Some(mapped) = digest.and_then(cache::try_load_ticks) {
             let series = Arc::new(Series::mapped(mapped));
             if snapshot_matches(name, config, files, digest, &stamps) {
@@ -218,7 +219,7 @@ fn read(
         // The leader may have published while this caller waited: check again
         // before parsing the same bytes a second time.
         loop {
-            let stamps = fingerprint::of_paths(files);
+            let stamps = cache::stamps(files);
             if let Some(mapped) = digest.and_then(cache::try_load_ticks) {
                 let series = Arc::new(Series::mapped(mapped));
                 if snapshot_matches(name, config, files, digest, &stamps) {
@@ -248,11 +249,11 @@ fn snapshot_matches(
     name: &str,
     config: &SourceConfig,
     files: &[PathBuf],
-    digest: Option<&[u8; 32]>,
-    stamps: &[fingerprint::Fingerprint],
+    digest: Option<&Digest>,
+    stamps: &[Fingerprint],
 ) -> bool {
     digest.map_or_else(
-        || fingerprint::of_paths(files) == stamps,
+        || cache::stamps(files) == stamps,
         |expected| cache::source_digest_with(name, config, Some(files)) == Some(*expected),
     )
 }
@@ -263,8 +264,8 @@ fn session_hit(
     name: &str,
     config: &SourceConfig,
     files: &[PathBuf],
-    digest: Option<&[u8; 32]>,
-    stamps: &[fingerprint::Fingerprint],
+    digest: Option<&Digest>,
+    stamps: &[Fingerprint],
     series: Arc<Series>,
 ) -> Arc<Series> {
     if snapshot_matches(name, config, files, digest, stamps)
@@ -281,9 +282,9 @@ fn parse_and_store(
     config: &SourceConfig,
     options: &FileOptions<'_>,
     files: &[PathBuf],
-    digest: Option<&[u8; 32]>,
+    digest: Option<&Digest>,
     key: &[u8],
-    stamps: Vec<fingerprint::Fingerprint>,
+    stamps: Vec<Fingerprint>,
 ) -> Result<(Arc<Series>, bool), SourceError> {
     let (columns, skipped) = read_sources(files, options)?;
     if !snapshot_matches(name, config, files, digest, &stamps) {
@@ -318,11 +319,11 @@ fn gate_key(key: &[u8]) -> Vec<u8> {
 /// that has one keys the memo by it and a changed file is a different key.  With
 /// no digest the key is the file list and every option that changes what the
 /// parse produces, and the entry's stamps decide whether it still holds.
-fn session_key(files: &[PathBuf], options: &FileOptions<'_>, digest: Option<&[u8; 32]>) -> Vec<u8> {
+fn session_key(files: &[PathBuf], options: &FileOptions<'_>, digest: Option<&Digest>) -> Vec<u8> {
     let mut key = Vec::with_capacity(64);
     if let Some(digest) = digest {
         key.extend_from_slice(b"digest\0");
-        key.extend_from_slice(digest);
+        key.extend_from_slice(digest.as_bytes());
         return key;
     }
     for file in files {

@@ -94,7 +94,12 @@
             pname = "tickdata";
             version = workspaceVersion;
             src = craneLib.cleanCargoSource ./.;
-            cargoLock.lockFile = ./Cargo.lock;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              outputHashes = {
+                "common-nix-store-0.1.0" = "sha256-645oUmbkLw+BqmJ/8+PUoEtktRxFGUvmnzZaWSqxUQE=";
+              };
+            };
             nativeBuildInputs = [
               pkgs.rustPlatform.maturinBuildHook
               python

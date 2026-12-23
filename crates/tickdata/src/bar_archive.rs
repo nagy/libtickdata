@@ -511,7 +511,7 @@ mod tests {
         let bars = minutes(1_767_225_600 * 1_000_000_000, 3);
         let blob = encode(&bars, 0).expect("cacheable bars");
         assert_eq!(
-            crate::cache::hex_digest(&Sha256::digest(&blob).into()),
+            common_nix_store::hex_digest(&Sha256::digest(&blob).into()),
             "8e8f52ba0daf89b30605ee9d269d8f1dfbfdeb7b023afb3224a04a6e799535b9",
             "archive layout moved: bump MAGIC's version byte and CACHE_EPOCH"
         );

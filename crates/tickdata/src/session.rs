@@ -12,11 +12,11 @@
 //! series is dropped by file stamps rather than by time: an entry is served only
 //! while the files still fingerprint the way they did when it was parsed, so an
 //! edited feed replaces its entry instead of answering stale ticks.  The stamps
-//! are the same (mtime, size) pair [`crate::fingerprint`] uses everywhere, with
-//! the same documented blind spot: a writer that rewrites the bytes and restores
-//! the mtime is not noticed.  A caller that has a content digest keys the entry
-//! by it instead, and then a changed file is a different key rather than a
-//! stamp comparison.
+//! are the same (mtime, size) pair `common_nix_store::Fingerprint` uses
+//! everywhere, with the same documented blind spot: a writer that rewrites the
+//! bytes and restores the mtime is not noticed.  A caller that has a content
+//! digest keys the entry by it instead, and then a changed file is a different
+//! key rather than a stamp comparison.
 //!
 //! The lock is never held across a parse: one caller parses a file set while
 //! the others yield to rayon and recheck the memo, so a concurrent read does
@@ -24,9 +24,10 @@
 
 use std::sync::{Arc, LazyLock, Mutex};
 
+use common_nix_store::Fingerprint;
+
 use crate::{
     bar::OhlcvBar,
-    fingerprint::Fingerprint,
     tick_archive::MappedTicks,
     tick_column::{TickColumns, TickSlice},
     timeframe::Timeframe,
@@ -255,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_new_stamp_replaces_the_entry_it_does_not_keep_it() {
-        use crate::fingerprint::Fingerprint;
+        use common_nix_store::Fingerprint;
 
         let key = b"a new stamp replaces the entry".to_vec();
         let before = Fingerprint::Stat {
@@ -294,7 +295,7 @@ mod tests {
 
     #[test]
     fn bars_round_trip_per_timeframe_and_replace_on_new_stamps() {
-        use crate::fingerprint::Fingerprint;
+        use common_nix_store::Fingerprint;
 
         let key = b"bars round trip".to_vec();
         let bars = std::sync::Arc::new(Vec::new());
@@ -334,7 +335,7 @@ mod tests {
 
     #[test]
     fn changed_stamps_are_a_miss() {
-        use crate::fingerprint::Fingerprint;
+        use common_nix_store::Fingerprint;
 
         let key = b"changed stamps are a miss".to_vec();
         put(

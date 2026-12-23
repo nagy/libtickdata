@@ -49,12 +49,9 @@ pub mod timeframe;
 mod bar_archive;
 mod cache;
 mod date;
-mod digest;
-mod fingerprint;
 mod option;
 mod session;
 mod shared_load;
-mod store;
 mod tick_archive;
 
 #[doc(inline)]

@@ -37,9 +37,9 @@ command; `nix store gc` reclaims entries.
 - A file-backed source's digest covers its name, kind, option table, and the
   content of every file it reads. Globs are expanded once per load so the key
   and the read name the same files. The content digest is memoized in process
-  and in a durable stamp store (`TICKDATA_DIGEST_STORE`, default
-  `$XDG_CACHE_HOME/tickdata/digests`); a stamp mismatch falls back to a full
-  hash.
+  and in a durable stamp store (`TICKDATA_DIGEST_STORE`, a directory; default
+  `$XDG_CACHE_HOME/tickdata/digest-stamps`); a stamp mismatch falls back to a
+  full hash.
 - Inside one process, parsed tick series and bar series are memoized per source
   and timeframe, validated by content digest or file stamps. Concurrent cold
   reads of one key coalesce around one loader that yields to rayon while

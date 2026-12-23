@@ -15,8 +15,8 @@ default-members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# `emacs` 0.23 and pyo3 0.30 both require 1.87; nixpkgs pins a newer compiler.
-rust-version = "1.87"
+# `common-nix-store` (hallmark) requires 1.95; nixpkgs pins a newer compiler.
+rust-version = "1.95"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/nagy/libtickdata"
 
@@ -25,6 +25,7 @@ publish = false
 
 [workspace.dependencies]
 tickdata = { path = "crates/tickdata" }
+common-nix-store = { git = "https://github.com/nagy/common", rev = "19b03d5bfd418a3139b49c55ef81749da140674b" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -47,8 +48,7 @@ parquet = { version = "60", features = ["arrow"] }
 # The cache payload: a validated archive mapped rather than decoded, so a
 # windowed read touches pages instead of allocating bars.
 rkyv = { version = "0.8", features = ["std", "bytecheck"] }
-memmap2 = "0.9"
-sha2 = "0.10"
+sha2 = "0.11"
 rayon = "1"
 
 [workspace.lints.rust]

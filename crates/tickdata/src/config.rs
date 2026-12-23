@@ -33,6 +33,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use common_nix_store::Digest;
 use serde::{Deserialize, Serialize};
 
 use crate::{TickSource, demo, feed, source::SourceError};
@@ -354,7 +355,7 @@ impl Config {
         &self,
         name: &str,
         inputs: Option<&[PathBuf]>,
-        digest: Option<&[u8; 32]>,
+        digest: Option<&Digest>,
     ) -> Result<Box<dyn TickSource>, ConfigError> {
         let config = self
             .sources

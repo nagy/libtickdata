@@ -27,17 +27,24 @@
 //! because the usual cause is a configuration mistake (the client is not in
 //! `trusted-users`), not a transient failure.
 
-use std::{path::PathBuf, sync::Once};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex, Once},
+};
 
-use sha2::{Digest, Sha256};
-use tracing::{error, warn};
+#[cfg(test)]
+use common_nix_store::StorePath;
+use common_nix_store::{
+    Cache, Digest, EntryName, FileDigestCache, Fingerprint, KeyHasher, Store, hash_files,
+};
+use tracing::warn;
 
 use crate::{
     bar::OhlcvBar,
     bar_archive,
     config::SourceConfig,
     program_id::program_id,
-    store::{Store, StoreError},
     tick_archive::{self, MappedTicks},
     tick_column::TickColumns,
     timeframe::Timeframe,
@@ -59,43 +66,130 @@ pub fn cache_enabled() -> bool {
     std::env::var_os("TICKDATA_DISABLE_CACHE").is_none()
 }
 
-/// The store the cache lives in, or `None` when caching is off or Nix is not
-/// installed.
+/// The store the cache lives in, or `None` when Nix is not installed.
 ///
-/// Every reader degrades to aggregation on `None`.
-#[must_use]
-pub fn cache_store() -> Option<Store> {
-    Store::nix()
+/// Unit tests get a per-process scratch store so they never touch the machine's
+/// real store.  The CLI binary always discovers the real store.
+fn store() -> Option<Store> {
+    #[cfg(test)]
+    if std::env::var_os("NIX_STORE_DIR").is_none() {
+        let root = std::env::temp_dir().join(format!("tickdata-test-store-{}", std::process::id()));
+        std::fs::create_dir_all(&root).ok()?;
+        return Store::at(&root).ok();
+    }
+    let Some(requested) = std::env::var_os("NIX_STORE_DIR").filter(|dir| !dir.is_empty()) else {
+        return Store::nix();
+    };
+    let root = PathBuf::from(requested);
+    std::fs::create_dir_all(&root).ok()?;
+    let root = root.canonicalize().ok()?;
+    if root.as_path() == std::path::Path::new("/nix/store") {
+        return Store::nix();
+    }
+    Store::at(root).ok()
 }
 
-/// A digest rendered as lower-case hex, the spelling a store path carries.
+/// Whether a store is reachable for this process.
 #[must_use]
-pub fn hex_digest(digest: &[u8; 32]) -> String {
-    use std::fmt::Write as _;
-    digest
-        .iter()
-        .fold(String::with_capacity(64), |mut out, byte| {
-            write!(out, "{byte:02x}").expect("writing to a String never fails");
-            out
-        })
+pub fn store_available() -> bool {
+    store().is_some()
+}
+
+/// The process-wide cache handle, with its warn-once state and disable hint.
+fn cache() -> Option<&'static Cache> {
+    static CACHE: LazyLock<Option<Cache>> = LazyLock::new(|| {
+        if !cache_enabled() {
+            return None;
+        }
+        Some(Cache::new(store()?).with_hint("TICKDATA_DISABLE_CACHE"))
+    });
+    CACHE.as_ref()
+}
+
+/// The directory the durable input-digest stamps live in.
+///
+/// `TICKDATA_DIGEST_STORE` names the directory (one file per path list lives
+/// inside it); otherwise `$XDG_CACHE_HOME/tickdata/digest-stamps` or
+/// `~/.cache/tickdata/digest-stamps`.  The default moved off the old single
+/// `digests` file so a pre-existing file cannot block the new directory.  A
+/// custom value naming a regular file is treated as no durable directory.
+fn digest_dir() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("TICKDATA_DIGEST_STORE") {
+        let path = PathBuf::from(path);
+        return (!path.exists() || path.is_dir()).then_some(path);
+    }
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(dir).join("tickdata").join("digest-stamps"));
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/tickdata/digest-stamps"))
+}
+
+/// One in-process memo when no durable digest directory is available.
+type MemoryMemo = HashMap<Vec<PathBuf>, (Vec<Fingerprint>, Digest)>;
+
+/// Durable file-digest memos by directory, plus the no-directory process memo.
+static DIGEST_CACHES: LazyLock<Mutex<HashMap<PathBuf, Arc<FileDigestCache>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static MEMORY_MEMO: LazyLock<Mutex<MemoryMemo>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The content digest of the files, or `None` when they cannot be hashed.
+///
+/// A host without a cache directory still keeps the in-process memo; only the
+/// durable stamp tier is skipped.
+fn content_digest(files: &[PathBuf]) -> Option<Digest> {
+    if let Some(dir) = digest_dir() {
+        let cache = {
+            let mut caches = DIGEST_CACHES.lock().ok()?;
+            Arc::clone(
+                caches
+                    .entry(dir.clone())
+                    .or_insert_with(|| Arc::new(FileDigestCache::new(dir))),
+            )
+        };
+        return cache.digest(files).ok();
+    }
+    memory_digest(files)
+}
+
+/// The content digest with only the process memo available.
+fn memory_digest(files: &[PathBuf]) -> Option<Digest> {
+    loop {
+        let stamps = common_nix_store::of_paths(files).ok()?;
+        if let Some(digest) = MEMORY_MEMO.lock().ok().and_then(|memo| {
+            memo.get(files)
+                .filter(|(known, _)| *known == stamps)
+                .map(|(_, digest)| *digest)
+        }) {
+            return Some(digest);
+        }
+        let digest = hash_files(files).ok()?;
+        if common_nix_store::of_paths(files).ok()? != stamps {
+            continue;
+        }
+        if let Ok(mut memo) = MEMORY_MEMO.lock() {
+            memo.insert(files.to_vec(), (stamps, digest));
+        }
+        return Some(digest);
+    }
+}
+
+/// The file stamps for a list, or none when one cannot be stated.
+///
+/// An empty stamp list mismatches every stored entry, so a stamp error turns a
+/// memo lookup into a miss instead of serving stale data.
+pub fn stamps(files: &[PathBuf]) -> Vec<Fingerprint> {
+    common_nix_store::of_paths(files).unwrap_or_default()
 }
 
 /// The content digest of one source definition and, for a file-backed kind, of
 /// the files it reads.
-///
-/// Name, kind and options are hashed with separators so two definitions cannot
-/// hash alike by concatenation (`["ab","c"]` and `["a","bc"]`).  The option table
-/// is ordered, so the digest does not depend on how the file was written.  What
-/// the options alone cannot say is what the files hold: a feed is edited by
-/// writing a file, not by editing the config, so the files' own content digest
-/// joins the key.
 ///
 /// `None` when a file-backed source's files cannot be hashed — an unreadable
 /// file, a glob with no match.  The caller then runs without the cache, because
 /// an entry it cannot key is an entry it must not write or read.
 #[cfg(test)]
 #[must_use]
-pub fn source_digest(name: &str, config: &SourceConfig) -> Option<[u8; 32]> {
+pub fn source_digest(name: &str, config: &SourceConfig) -> Option<Digest> {
     let inputs = if config.kind == crate::feed::KIND {
         crate::feed::inputs(config).ok()
     } else {
@@ -115,44 +209,35 @@ pub fn source_digest_with(
     name: &str,
     config: &SourceConfig,
     inputs: Option<&[PathBuf]>,
-) -> Option<[u8; 32]> {
-    let mut hasher = definition_hasher(name, config);
+) -> Option<Digest> {
+    let mut hasher = definition_hasher("source", name, config);
     match input_digest(config, inputs) {
-        Inputs::None => hasher.update(b"\0inputs:none"),
-        Inputs::Digest(digest) => {
-            hasher.update(b"\0inputs:");
-            hasher.update(digest);
-        }
+        Inputs::None => hasher = hasher.field(b"inputs:none"),
+        Inputs::Digest(digest) => hasher = hasher.field(b"inputs:").field(digest.as_bytes()),
         Inputs::Unknown => return None,
     }
-    Some(hasher.finalize().into())
+    Some(hasher.finish())
 }
 
 /// The hash of a source definition and its expanded file list, without reading
 /// the files.  In-process bar memoization uses it when no content digest is
 /// available; file stamps decide whether the entry still holds.
 #[must_use]
-pub fn source_path_key(name: &str, config: &SourceConfig, files: &[PathBuf]) -> [u8; 32] {
-    let mut hasher = definition_hasher(name, config);
-    hasher.update(b"\0paths:");
+pub fn source_path_key(name: &str, config: &SourceConfig, files: &[PathBuf]) -> Digest {
+    let mut hasher = definition_hasher("source-paths", name, config);
     for file in files {
-        hasher.update(file.as_os_str().as_encoded_bytes());
-        hasher.update([0]);
+        hasher = hasher.field(file.as_os_str().as_encoded_bytes());
     }
-    hasher.finalize().into()
+    hasher.finish()
 }
 
 /// Name, kind and option table, the part of a source key that is not its files.
-fn definition_hasher(name: &str, config: &SourceConfig) -> Sha256 {
-    let mut hasher = Sha256::new();
-    hasher.update(name.as_bytes());
-    hasher.update([0]);
-    hasher.update(config.kind.as_bytes());
+fn definition_hasher(domain: &str, name: &str, config: &SourceConfig) -> KeyHasher {
+    let mut hasher = KeyHasher::new(&program_id(), domain)
+        .text(name)
+        .text(&config.kind);
     for (key, value) in &config.options {
-        hasher.update([0]);
-        hasher.update(key.as_bytes());
-        hasher.update(b"=");
-        hasher.update(value.to_string().as_bytes());
+        hasher = hasher.text(key).text(&value.to_string());
     }
     hasher
 }
@@ -162,7 +247,7 @@ enum Inputs {
     /// The kind reads no file, so its output follows from its options.
     None,
     /// The digest of every file the kind reads.
-    Digest([u8; 32]),
+    Digest(Digest),
     /// The kind reads files, and their content cannot be hashed right now.
     Unknown,
 }
@@ -173,22 +258,20 @@ fn input_digest(config: &SourceConfig, inputs: Option<&[PathBuf]>) -> Inputs {
         return Inputs::None;
     }
     let digest = match inputs {
-        Some(files) => crate::digest::content_digest(files),
+        Some(files) => content_digest(files),
         None => return Inputs::Unknown,
     };
     digest.map_or(Inputs::Unknown, Inputs::Digest)
 }
 
 /// The cache key of one series.
-fn key(digest: &[u8; 32], timeframe: Timeframe) -> Option<String> {
+fn key(digest: &Digest, timeframe: Timeframe) -> Option<Digest> {
     let nanos = timeframe.to_nanos()?;
-    let mut hasher = Sha256::new();
-    hasher.update(program_id().as_bytes());
-    hasher.update(DOMAIN.as_bytes());
-    hasher.update(digest);
-    hasher.update(nanos.to_le_bytes());
-    hasher.update([u8::from(matches!(timeframe, Timeframe::Weeks(_)))]);
-    Some(hex_digest(&hasher.finalize().into()))
+    let hasher = KeyHasher::new(&program_id(), DOMAIN)
+        .field(digest.as_bytes())
+        .field(nanos.to_le_bytes())
+        .field([u8::from(matches!(timeframe, Timeframe::Weeks(_)))]);
+    Some(hasher.finish())
 }
 
 /// The unit a series name is rendered in, largest first, with its length in
@@ -221,9 +304,15 @@ fn series_name(timeframe: Timeframe) -> String {
     format!("tickdata-ohlcv-{nanos}s")
 }
 
+/// The validated entry name of a bar series.
+fn series_entry_name(timeframe: Timeframe) -> EntryName {
+    EntryName::sanitize(&series_name(timeframe))
+}
+
 /// The store path of one series, or `None` when the timeframe has no duration.
-fn series_path(store: &Store, digest: &[u8; 32], timeframe: Timeframe) -> Option<PathBuf> {
-    Some(store.path(&key(digest, timeframe)?, &series_name(timeframe)))
+#[cfg(test)]
+fn series_path(store: &Store, digest: &Digest, timeframe: Timeframe) -> Option<StorePath> {
+    Some(store.path(&key(digest, timeframe)?, &series_entry_name(timeframe)))
 }
 
 /// The cache key of one tick series: the program id, the tick domain and the
@@ -232,17 +321,15 @@ fn series_path(store: &Store, digest: &[u8; 32], timeframe: Timeframe) -> Option
 /// The digest already carries the source's name, kind, options and the content
 /// of every file it reads, so an edited feed and an edited definition both name
 /// a different entry.
-fn tick_key(digest: &[u8; 32]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(program_id().as_bytes());
-    hasher.update(TICKS_DOMAIN.as_bytes());
-    hasher.update(digest);
-    hex_digest(&hasher.finalize().into())
+fn tick_key(digest: &Digest) -> Digest {
+    KeyHasher::new(&program_id(), TICKS_DOMAIN)
+        .field(digest.as_bytes())
+        .finish()
 }
 
-/// The store path of one tick series.
-fn tick_path(store: &Store, digest: &[u8; 32]) -> PathBuf {
-    store.path(&tick_key(digest), TICKS_NAME)
+/// The store name of the tick series.
+fn tick_name() -> EntryName {
+    EntryName::sanitize(TICKS_NAME)
 }
 
 /// Map the stored tick series for `digest`, or `None` on any miss.
@@ -253,15 +340,13 @@ fn tick_path(store: &Store, digest: &[u8; 32]) -> PathBuf {
 /// that is there but unreadable is dropped where the store is ours to repair, so
 /// a damaged file cannot be a permanent silent miss (the bar path does the same).
 #[must_use]
-pub fn try_load_ticks(digest: &[u8; 32]) -> Option<MappedTicks> {
-    let store = cache_store()?;
-    let path = tick_path(&store, digest);
-    let mapped = tick_archive::MappedTicks::new(Store::map(&path)?);
-    if mapped.is_none() {
-        store.discard(&path);
-        warn!("ignoring unusable tick cache {}", path.display());
-    }
-    mapped
+pub fn try_load_ticks(digest: &Digest) -> Option<MappedTicks> {
+    let cache = cache()?;
+    cache.get_with(
+        &tick_key(digest),
+        &tick_name(),
+        tick_archive::MappedTicks::new,
+    )
 }
 
 /// Store the tick series `digest` names, answering whether the entry is there
@@ -270,24 +355,18 @@ pub fn try_load_ticks(digest: &[u8; 32]) -> Option<MappedTicks> {
 /// Best-effort like every cache write: the caller already holds the columns, so
 /// a store that refuses the write reports once and the answer stands.  An empty
 /// series is not cached.
-pub fn store_ticks(digest: &[u8; 32], columns: &TickColumns, skipped: u64) -> bool {
+pub fn store_ticks(digest: &Digest, columns: &TickColumns, skipped: u64) -> bool {
     if columns.is_empty() {
         return false;
     }
-    let Some(store) = cache_store() else {
+    let Some(cache) = cache() else {
         return false;
     };
     let Some(bytes) = tick_archive::encode(columns, skipped) else {
         warn_once_unencodable("tick");
         return false;
     };
-    match store.write(&tick_path(&store, digest), &bytes) {
-        Ok(()) => true,
-        Err(error) => {
-            warn_once(&error);
-            false
-        }
-    }
+    cache.put(&tick_key(digest), &tick_name(), &bytes)
 }
 
 /// Load cached bars for `digest` at `timeframe`, if an entry exists.
@@ -295,19 +374,13 @@ pub fn store_ticks(digest: &[u8; 32], columns: &TickColumns, skipped: u64) -> bo
 /// Returns `None` on any cache miss, including no store, an entry that fails to
 /// validate, or one whose columns disagree.  A hit carries the count of rows the
 /// original read skipped, so a warm run reports what a cold one would.
-pub fn try_load(digest: &[u8; 32], timeframe: Timeframe) -> Option<(Vec<OhlcvBar>, u64)> {
-    let store = cache_store()?;
-    let path = series_path(&store, digest, timeframe)?;
-    let blob = Store::map(&path)?;
-    if let Some(cached) = bar_archive::decode(&blob) {
-        return Some(cached);
-    }
-    // A path the store already holds is never rewritten, so a damaged entry
-    // would be a miss on every later run; drop it where the store is ours to
-    // repair.
-    store.discard(&path);
-    warn!("ignoring unusable bar cache {}", path.display());
-    None
+pub fn try_load(digest: &Digest, timeframe: Timeframe) -> Option<(Vec<OhlcvBar>, u64)> {
+    let cache = cache()?;
+    let key = key(digest, timeframe)?;
+    let name = series_entry_name(timeframe);
+    cache.get_with(&key, &name, |mapping| {
+        bar_archive::decode(mapping.as_slice())
+    })
 }
 
 /// The extent of the cached bars: the first bar's open and the last bar's close,
@@ -317,11 +390,13 @@ pub fn try_load(digest: &[u8; 32], timeframe: Timeframe) -> Option<(Vec<OhlcvBar
 /// them, so this validates the archive and reads them out of its chunk headers.
 /// `None` on any miss.
 #[must_use]
-pub fn try_load_extent(digest: &[u8; 32], timeframe: Timeframe) -> Option<(i64, i64)> {
-    let store = cache_store()?;
-    let path = series_path(&store, digest, timeframe)?;
-    let blob = Store::map(&path)?;
-    bar_archive::extent(&blob)
+pub fn try_load_extent(digest: &Digest, timeframe: Timeframe) -> Option<(i64, i64)> {
+    let cache = cache()?;
+    let key = key(digest, timeframe)?;
+    let name = series_entry_name(timeframe);
+    cache.get_with(&key, &name, |mapping| {
+        bar_archive::extent(mapping.as_slice())
+    })
 }
 
 /// Store `bars` in the cache for `digest` at `timeframe`.
@@ -330,23 +405,21 @@ pub fn try_load_extent(digest: &[u8; 32], timeframe: Timeframe) -> Option<(i64, 
 /// cache entry is an optimization, so a stopped daemon or a keyed-out client must
 /// not fail a command that already has its answer.  An empty series, or one
 /// whose decimal mantissa does not fit a column entry, is not cached at all.
-pub fn store_cached(digest: &[u8; 32], timeframe: Timeframe, bars: &[OhlcvBar], skipped: u64) {
+pub fn store_cached(digest: &Digest, timeframe: Timeframe, bars: &[OhlcvBar], skipped: u64) {
     if bars.is_empty() {
         return;
     }
-    let Some(store) = cache_store() else {
+    let Some(cache) = cache() else {
         return;
     };
     let Some(bytes) = bar_archive::encode(bars, skipped) else {
         warn_once_unencodable("bar");
         return;
     };
-    let Some(path) = series_path(&store, digest, timeframe) else {
+    let Some(key) = key(digest, timeframe) else {
         return;
     };
-    if let Err(error) = store.write(&path, &bytes) {
-        warn_once(&error);
-    }
+    cache.put(&key, &series_entry_name(timeframe), &bytes);
 }
 
 /// Report once that a series is too wide to cache.
@@ -371,22 +444,10 @@ fn warn_once_unencodable(what: &str) {
     });
 }
 
-/// Report the first cache-write failure of the process.
-///
-/// Repeating it per entry would bury whatever the command was actually doing, and
-/// the usual cause — a client missing from `trusted-users` — is one fix.
-fn warn_once(error: &StoreError) {
-    static WARNED: Once = Once::new();
-    WARNED.call_once(|| {
-        error!(
-            "cannot write the cache: {error}\nhint: set TICKDATA_DISABLE_CACHE=1 to run without \
-             the cache"
-        );
-    });
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::Config;
 
@@ -435,14 +496,14 @@ mod tests {
 
     #[test]
     fn a_key_names_the_duration_and_the_digest() {
-        let digest = [7_u8; 32];
+        let digest = Digest::from([7_u8; 32]);
         assert_ne!(
             key(&digest, Timeframe::Minutes(1)),
             key(&digest, Timeframe::Minutes(5))
         );
         assert_ne!(
             key(&digest, Timeframe::Minutes(1)),
-            key(&[8_u8; 32], Timeframe::Minutes(1))
+            key(&Digest::from([8_u8; 32]), Timeframe::Minutes(1))
         );
         assert_eq!(
             key(&digest, Timeframe::Minutes(1)),
@@ -470,8 +531,8 @@ mod tests {
     /// path, whichever `Timeframe` the two callers spelled.
     #[test]
     fn one_duration_has_one_entry() {
-        let store = Store::at("/nix/store");
-        let digest = [1_u8; 32];
+        let store = Store::at("/nix/store").unwrap();
+        let digest = Digest::from([1_u8; 32]);
 
         assert_eq!(
             series_path(&store, &digest, Timeframe::Hours(1)),
@@ -523,7 +584,7 @@ mod tests {
     /// machine's own.
     #[test]
     fn a_tick_series_round_trips_through_a_scratch_store() {
-        let digest = [7u8; 32];
+        let digest = Digest::from([7u8; 32]);
         let columns = crate::TickColumns::from_rows(
             [
                 (1, "100.5".parse().expect("a decimal")),
@@ -548,14 +609,14 @@ mod tests {
             Some("ES")
         );
 
-        let other = [8u8; 32];
+        let other = Digest::from([8u8; 32]);
         assert!(try_load_ticks(&other).is_none(), "one digest, one entry");
     }
 
     #[test]
     fn a_series_round_trips_through_a_scratch_store() {
         let dir = std::env::temp_dir().join(format!("tickdata-cache-test-{}", std::process::id()));
-        let store = Store::at(&dir);
+        let store = Store::at(&dir).unwrap();
         let digest = source_digest("demo", &source("demo", &[])).expect("a digest");
         let timeframe = Timeframe::Minutes(1);
         let path = series_path(&store, &digest, timeframe).expect("a duration");
@@ -568,10 +629,50 @@ mod tests {
         let blob = bar_archive::encode(&bars, 0).expect("cacheable bars");
         store.write(&path, &blob).unwrap();
 
-        assert_eq!(
-            bar_archive::decode(&Store::map(&path).unwrap()),
-            Some((bars, 0))
-        );
+        let mapping = store.map(&path).unwrap().expect("the written mapping");
+        assert_eq!(bar_archive::decode(mapping.as_slice()), Some((bars, 0)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Eight threads read one file set at once, all inside a two-thread pool.
+    /// The digest memo's lock must not be held across the hash: a worker parked
+    /// on it leaves the hash with no thread to run on, and this test stops
+    /// answering.
+    #[test]
+    fn concurrent_digests_agree() {
+        let dir =
+            std::env::temp_dir().join(format!("tickdata-cache-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a creatable scratch directory");
+        let file = dir.join("a.csv");
+        std::fs::write(&file, "price\n100\n").expect("a written file");
+        let cache = Arc::new(FileDigestCache::new(dir.join("digests")));
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("a built pool"),
+        );
+        let start = Arc::new(std::sync::Barrier::new(8));
+        let handles: [_; 8] = std::array::from_fn(|_| {
+            let file = file.clone();
+            let cache = Arc::clone(&cache);
+            let pool = Arc::clone(&pool);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                pool.install(|| cache.digest(&[file]))
+            })
+        });
+        let digests: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a finished thread"))
+            .collect();
+        let first = digests[0].as_ref().expect("a digest");
+        assert!(
+            digests
+                .iter()
+                .all(|digest| digest.as_ref().ok() == Some(first))
+        );
+        std::fs::remove_dir_all(&dir).expect("a removable scratch directory");
     }
 }

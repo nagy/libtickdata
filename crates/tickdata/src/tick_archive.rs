@@ -38,7 +38,7 @@
 //! [`MappedTicks`] hand out slices that live as long as the mapping instead of a
 //! copy.
 
-use memmap2::Mmap;
+use common_nix_store::Mapping;
 
 use crate::{
     tick::Symbol,
@@ -106,8 +106,10 @@ pub fn decode(blob: &[u8]) -> Option<(TickColumns, u64)> {
     let layout = Layout::parse(blob)?;
     let column = |at: usize| -> Option<Vec<i64>> {
         blob.get(at..at + layout.len.checked_mul(8)?)?
-            .chunks_exact(8)
-            .map(|word| Some(i64::from_le_bytes(word.try_into().ok()?)))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| Some(i64::from_le_bytes(*word)))
             .collect()
     };
     Some((
@@ -201,8 +203,8 @@ const fn align_eight(bytes: usize) -> usize {
 /// the columns: a reader that maps this entry allocates one symbol and nothing
 /// else.
 pub struct MappedTicks {
-    mmap: Mmap,
-    /// The parsed header: offsets into `mmap` plus the scalar fields.
+    mapping: Mapping,
+    /// The parsed header: offsets into `mapping` plus the scalar fields.
     layout: Layout,
 }
 
@@ -217,15 +219,15 @@ impl std::fmt::Debug for MappedTicks {
 }
 
 impl MappedTicks {
-    /// Read `mmap` as an entry, or `None` when it is not one this module wrote.
-    pub(crate) fn new(mmap: Mmap) -> Option<Self> {
-        let layout = Layout::parse(&mmap)?;
-        Some(Self { mmap, layout })
+    /// Read `mapping` as an entry, or `None` when it is not one this module wrote.
+    pub(crate) fn new(mapping: Mapping) -> Option<Self> {
+        let layout = Layout::parse(mapping.as_slice())?;
+        Some(Self { mapping, layout })
     }
 
     /// The columns of the mapping.
     pub(crate) fn slice(&self) -> TickSlice<'_> {
-        self.layout.slice(&self.mmap)
+        self.layout.slice(self.mapping.as_slice())
     }
 
     /// Malformed rows the load that wrote this entry skipped.

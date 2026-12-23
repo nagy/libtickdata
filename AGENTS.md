@@ -3,7 +3,7 @@
 ## Purpose
 
 Tick data behind one interface: a configured source kind produces `Tick`s, and
-the crate aggregates them into cached OHLCV bars. Rust 1.87, edition 2024.
+the crate aggregates them into cached OHLCV bars. Rust 1.95, edition 2024.
 License: AGPL-3.0-or-later. Ships the `tickdata` crate and command, a Python
 extension module, and an Emacs module wrapped by `tickdata.el`.
 
@@ -12,7 +12,9 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
 - `crates/tickdata` — the library: tick and bar types, tick columns, timeframes,
   config, the `demo` and `files` kinds, aggregation, the Nix-store cache (a
   mapped tick entry per source, a mapped bar entry per timeframe) and the
-  process' parsed-series memo.
+  process' parsed-series memo. The store, daemon, fingerprints and file-digest
+  memo come from `common_nix_store`; `cache.rs` owns tickdata's key fields and
+  archive names.
 - `crates/tickdata-cli` — the `tickdata` command; `testdata/` holds the golden
   snapshots.
 - `crates/tickdata-py` — pyo3 extension module, built as a wheel by maturin.
@@ -55,8 +57,9 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
   `NoKey`, `NoEntry`); the CLI must not collapse them into one hint.
 - A file-backed kind expands its globs once. The cache digest and the read take
   the same path list, so an entry can never name bytes the run did not read.
-- `digest::DOMAIN` moves with `hash_files` or `Fingerprint`; without the bump a
-  new hash pass would reuse an old stored digest.
+- The file-digest domain in `common_nix_store` moves with `hash_files` or
+  `Fingerprint`; without the bump a new hash pass would reuse an old stored
+  digest.
 - A source that already holds its ticks answers `TickSource::columns`; aggregate
   that slice instead of cloning every tick through the iterator. `load_bars`
   goes through `aggregate_columns`, the one kernel.
@@ -71,7 +74,7 @@ extension module, and an Emacs module wrapped by `tickdata.el`.
   rather than `Minutes(10080)`.
 - Never hold a lock across rayon work. A worker parked on a lock is a worker the
   hash or the aggregation cannot use. Enforced by
-  `digest::tests::concurrent_reads_agree`.
+  `cache::tests::concurrent_digests_agree`.
 - Bump `CACHE_EPOCH` and the `MAGIC` version byte together when either archive
   layout moves: the bar archive and the flat tick archive. rkyv's byte check
   accepts both layouts, and the tick archive's header is read by hand.

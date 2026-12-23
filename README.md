@@ -87,7 +87,7 @@ not mention:
 | `TICKDATA_DEFAULT_SOURCE` | source used when the caller names none |
 | `TICKDATA_SOURCE_<NAME>__KIND` | set or create a source kind |
 | `TICKDATA_SOURCE_<NAME>__<OPTION>` | set one option as a string |
-| `TICKDATA_DIGEST_STORE` | file holding the input-content digests (default `$XDG_CACHE_HOME/tickdata/digests`) |
+| `TICKDATA_DIGEST_STORE` | directory holding the input-content digest stamps (default `$XDG_CACHE_HOME/tickdata/digest-stamps`) |
 | `TICKDATA_DISABLE_CACHE` | any value turns the bar cache off |
 
 `<NAME>` is the configured source name upper-cased with non-alphanumeric
