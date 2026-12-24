@@ -7,9 +7,9 @@ before or after a subcommand.
 
 ```console
 tickdata sources [--json]
-tickdata ticks [--source NAME] [--limit N] [--format json|table|csv]
-tickdata extent [--source NAME] [--timeframe TF] [--format json|table|csv]
-tickdata bars [--source NAME] [--timeframe TF] [--format json|table|csv] [--no-cache]
+tickdata ticks [--source NAME] [--limit N] [--format json|table|csv] [--json]
+tickdata extent [--source NAME] [--timeframe TF] [--format json|table|csv] [--json]
+tickdata bars [--source NAME] [--timeframe TF] [--format json|table|csv] [--json] [--no-cache]
 tickdata config [--json]
 tickdata completions <bash|zsh|fish|powershell|elvish>
 ```
@@ -40,8 +40,9 @@ tickdata completions <bash|zsh|fish|powershell|elvish>
   shell. The script calls back into `tickdata` to complete subcommands, flags,
   timeframe presets, and configured source names.
 
-Default output format for `ticks`, `bars`, and `extent` is `json`. Default
-timeframe is `1m`.
+Default output format for `ticks`, `bars`, and `extent` is table on a terminal
+and CSV when piped. `--format` picks a format explicitly, and `--json` is an
+alias for `--format json`. Default timeframe is `1m`.
 
 ## Shell completions
 
@@ -69,12 +70,8 @@ source.
 
 ## Timeframes
 
-Accepted forms:
-
-- count plus unit: `30s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`
-- label form: `M15`, `H1`, `D1`, `W1` (uppercase unit letter, then count)
-
-Zero counts and unknown units are rejected.
+`--timeframe` defaults to `1m`. Accepted forms and bucket rules are in
+[bars and timeframes](bars.md).
 
 ## Logging and errors
 

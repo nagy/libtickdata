@@ -39,11 +39,13 @@ tickdata --config ./config.toml config --json
 
 ## References
 
-- [Configuration and sources](references/config.md) — file lookup, `demo`,
-  `files`, column rules, and environment variables.
-- [CLI](references/cli.md) — commands, flags, output formats, logging, and
-  errors.
-- [Bars and cache](references/cache.md) — bucket rules, cache keys, extents,
-  invalidation, and disabling the cache.
-- [Emacs](references/emacs.md) — `tickdata.el` functions, module path, and
-  property lists.
+- [Configuration and sources](references/config.md) — use when choosing
+  sources, file columns, or `TICKDATA_*` overrides.
+- [CLI](references/cli.md) — use when running `tickdata`, parsing output, or
+  diagnosing errors.
+- [Bars and timeframes](references/bars.md) — use when aggregating bars,
+  choosing timeframes, or working with as-of reads.
+- [Cache](references/cache.md) — use when checking extents, cache misses,
+  invalidation, or disabling the cache.
+- [Emacs](references/emacs.md) — use when calling `tickdata.el` functions or
+  configuring the module path.
