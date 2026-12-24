@@ -235,26 +235,125 @@ fn load_ticks_prepared(
         let source = match prepared.inputs.as_deref() {
             Some(files) => {
                 feed::FileSource::from_inputs(name, source_config, files, prepared.digest.as_ref())
-                    .map_err(LoadError::from)?
+                    .map_err(|error| LoadError::Config(ConfigError::Source(error)))?
             }
-            None => feed::FileSource::from_config(name, source_config).map_err(LoadError::from)?,
+            None => feed::FileSource::from_config(name, source_config)
+                .map_err(|error| LoadError::Config(ConfigError::Source(error)))?,
         };
         return Ok(TickSeries::new(source.into_series()));
     }
-    let mut source = config.build_source_with_inputs(
+    load_streaming_ticks(
+        config,
         name,
+        source_config,
         prepared.inputs.as_deref(),
         prepared.digest.as_ref(),
-    )?;
-    let mut ticks = Vec::new();
-    for tick in &mut *source {
-        ticks.push(tick?);
+    )
+}
+
+/// Load tick columns from a kind that produces rows instead of holding a file
+/// set, using the same tick entry, session memo and coalescing gate.
+fn load_streaming_ticks(
+    config: &Config,
+    name: &str,
+    source_config: &SourceConfig,
+    inputs: Option<&[PathBuf]>,
+    digest: Option<&Digest>,
+) -> Result<TickSeries, LoadError> {
+    let identity = source_identity(name, source_config, inputs, digest);
+    let key = identity.as_ref().map(|identity| identity.key.clone());
+    let stamps = identity
+        .as_ref()
+        .map(SourceIdentity::stamps)
+        .unwrap_or_default();
+    if let Some(digest) = digest
+        && let Some(mapped) = cache::try_load_ticks(digest)
+    {
+        let series = Arc::new(session::Series::mapped(mapped));
+        if let Some(key) = key {
+            session::put(key, stamps, Arc::clone(&series));
+        }
+        return Ok(TickSeries::new(series));
     }
+    let (Some(key), Some(gate)) = (
+        key,
+        identity.as_ref().map(|identity| {
+            let mut gate = Vec::with_capacity(identity.key.len() + 6);
+            gate.extend_from_slice(b"ticks\0");
+            gate.extend_from_slice(&identity.key);
+            gate
+        }),
+    ) else {
+        let (columns, skipped) = read_streaming_columns(config, name, inputs, digest)?;
+        return Ok(TickSeries::new(Arc::new(session::Series::columns(
+            columns, skipped,
+        ))));
+    };
+    loop {
+        if let Some(series) = session::get(&key, &stamps) {
+            if let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
+                cache::store_ticks(digest, columns, series.skipped());
+            }
+            return Ok(TickSeries::new(series));
+        }
+        let Some(leader) = shared_load::take(gate.clone()) else {
+            shared_load::wait_for_leader();
+            continue;
+        };
+        // Another caller may have published while we waited for the gate.
+        if let Some(series) = session::get(&key, &stamps) {
+            if let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
+                cache::store_ticks(digest, columns, series.skipped());
+            }
+            drop(leader);
+            return Ok(TickSeries::new(series));
+        }
+        match read_streaming_columns(config, name, inputs, digest) {
+            Ok((columns, skipped)) => {
+                let series = if let Some(digest) = digest
+                    && cache::store_ticks(digest, &columns, skipped)
+                    && let Some(mapped) = cache::try_load_ticks(digest)
+                {
+                    Arc::new(session::Series::mapped(mapped))
+                } else {
+                    Arc::new(session::Series::columns(columns, skipped))
+                };
+                session::put(key, stamps, Arc::clone(&series));
+                drop(leader);
+                return Ok(TickSeries::new(series));
+            }
+            Err(error) => {
+                drop(leader);
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Collect one streaming source's rows into columns.
+fn read_streaming_columns(
+    config: &Config,
+    name: &str,
+    inputs: Option<&[PathBuf]>,
+    digest: Option<&Digest>,
+) -> Result<(TickColumns, u64), LoadError> {
+    let mut source = config.build_source_with_inputs(name, inputs, digest)?;
+    let columns = if let Some(columns) = source.columns() {
+        TickColumns::from_parts(
+            columns.timestamps().to_vec(),
+            columns.mantissas().to_vec(),
+            columns.price_scale(),
+            columns.symbol().cloned(),
+        )
+    } else {
+        let mut ticks = Vec::new();
+        for tick in &mut *source {
+            ticks.push(tick?);
+        }
+        TickColumns::from_ticks(ticks).map_err(crate::bar::BarError::Columns)?
+    };
     let skipped = source.skipped();
-    let columns = TickColumns::from_ticks(ticks).map_err(crate::bar::BarError::Columns)?;
-    Ok(TickSeries::new(Arc::new(session::Series::columns(
-        columns, skipped,
-    ))))
+    Ok((columns, skipped))
 }
 
 /// Load the bars of one configured source at `timeframe`.
@@ -746,10 +845,25 @@ fn load_bars_direct(
         identity,
         timeframe,
         || {
-            let mut source = config.build_source_with_inputs(name, inputs, None)?;
-            let bars = aggregate_source(&mut source, timeframe)?;
-            let skipped = source.skipped();
-            Ok(BarSeries { bars, skipped })
+            let source_config =
+                config
+                    .sources
+                    .get(name)
+                    .ok_or_else(|| ConfigError::UnknownSource {
+                        name: name.to_owned(),
+                    })?;
+            if source_config.kind == feed::KIND {
+                let mut source = config.build_source_with_inputs(name, inputs, None)?;
+                let bars = aggregate_source(&mut source, timeframe)?;
+                let skipped = source.skipped();
+                return Ok(BarSeries { bars, skipped });
+            }
+            let series = load_streaming_ticks(config, name, source_config, inputs, None)?;
+            let bars = aggregate_columns(series.slice(), timeframe)?;
+            Ok(BarSeries {
+                bars,
+                skipped: series.skipped(),
+            })
         },
         || true,
     )
@@ -787,9 +901,23 @@ fn load_bars_inner(
                     skipped: chained.skipped,
                 });
             }
-            let mut source = config.build_source_with_inputs(name, inputs, Some(digest))?;
-            let bars = aggregate_source(&mut source, timeframe)?;
-            let skipped = source.skipped();
+            let source_config =
+                config
+                    .sources
+                    .get(name)
+                    .ok_or_else(|| ConfigError::UnknownSource {
+                        name: name.to_owned(),
+                    })?;
+            let (bars, skipped) = if source_config.kind == feed::KIND {
+                let mut source = config.build_source_with_inputs(name, inputs, Some(digest))?;
+                let bars = aggregate_source(&mut source, timeframe)?;
+                (bars, source.skipped())
+            } else {
+                let series =
+                    load_streaming_ticks(config, name, source_config, inputs, Some(digest))?;
+                let bars = aggregate_columns(series.slice(), timeframe)?;
+                (bars, series.skipped())
+            };
             if digest_current(config, name, inputs, digest) {
                 cache::store_cached(digest, timeframe, &bars, skipped);
             }
@@ -1161,8 +1289,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a creatable scratch directory");
         let path = dir.join("ticks.csv");
-        let csv = "timestamp,price,symbol\n2024-01-01T00:00:00Z,100,ES\n2024-01-01T00:00:30Z,\
-                   not-a-price,ES\n2024-01-01T00:01:00Z,101,ES\n";
+        let csv = "timestamp,price,symbol\n2024-01-01T00:00:00Z,100,ES\n2024-01-01T00:00:15Z,\
+                   100,BAD SYMBOL\n2024-01-01T00:00:30Z,not-a-price,ES\n\
+                   2024-01-01T00:01:00Z,101,ES\n";
         std::fs::write(&path, csv).expect("a written file");
         let config = Config::parse(&format!(
             "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
@@ -1173,15 +1302,49 @@ mod tests {
         let cached = load_ticks(&config, "ticks").expect("loadable ticks");
         let direct = load_ticks_uncached(&config, "ticks").expect("loadable ticks");
         assert_eq!(cached.len(), 2);
-        assert_eq!(cached.skipped(), 1);
+        assert_eq!(cached.skipped(), 2);
         assert_eq!(cached.slice().timestamps(), direct.slice().timestamps());
         assert_eq!(cached.slice().mantissas(), direct.slice().mantissas());
         assert_eq!(cached.slice().price_scale(), direct.slice().price_scale());
-        assert_eq!(direct.skipped(), 1);
+        assert_eq!(direct.skipped(), 2);
         let bars = load_bars(&config, "ticks", Timeframe::Minutes(1)).expect("loadable bars");
         assert_eq!(bars.bars.len(), 2);
-        assert_eq!(bars.skipped, 1);
+        assert_eq!(bars.skipped, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_ticks_uses_the_cache_and_memo_for_a_streaming_source() {
+        let config = config();
+        let cached = load_ticks(&config, "demo").expect("loadable ticks");
+        let source = &config.sources["demo"];
+        let digest = cache::source_digest_with("demo", source, None).expect("a source digest");
+        assert!(
+            cache::try_load_ticks(&digest).is_some(),
+            "load_ticks writes the streaming source's tick entry"
+        );
+        let identity = source_identity("demo", source, None, Some(&digest))
+            .expect("a streaming source identity");
+        assert!(
+            session::get(&identity.key, &identity.stamps()).is_some(),
+            "the streaming series lands in the process memo"
+        );
+        let again = load_ticks(&config, "demo").expect("memoized ticks");
+        assert_eq!(again.skipped(), cached.skipped());
+        let direct = load_ticks_uncached(&config, "demo").expect("loadable ticks");
+        assert_eq!(cached.len(), direct.len());
+        assert_eq!(cached.slice().timestamps(), direct.slice().timestamps());
+        assert_eq!(cached.slice().mantissas(), direct.slice().mantissas());
+        assert_eq!(cached.slice().price_scale(), direct.slice().price_scale());
+        let bars = load_bars(&config, "demo", Timeframe::Minutes(1)).expect("loadable bars");
+        let summed: u64 = bars.bars.iter().map(|bar| bar.tick_count).sum();
+        assert_eq!(
+            cached.len(),
+            usize::try_from(summed).expect("tick count fits usize")
+        );
+        let uncached_bars =
+            load_bars_uncached(&config, "demo", Timeframe::Minutes(1)).expect("uncached bars");
+        assert_eq!(uncached_bars, bars);
     }
 
     #[test]

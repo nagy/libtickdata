@@ -393,6 +393,11 @@ pub(super) fn fold_row_symbol(symbol: &mut Option<Symbol>, text: &str) -> Result
     if text.is_empty() {
         return Err(RowProblem::Skip("symbol is empty".to_owned()));
     }
+    if text.chars().any(char::is_whitespace) {
+        return Err(RowProblem::Skip(format!(
+            "symbol must not contain whitespace, got {text:?}"
+        )));
+    }
     match symbol {
         Some(known) if known.as_str() != text => Err(RowProblem::OtherSymbol(text.to_owned())),
         Some(_) => Ok(()),

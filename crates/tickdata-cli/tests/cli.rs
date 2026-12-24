@@ -564,7 +564,9 @@ step = 0.00000001
         "stderr: {}",
         String::from_utf8_lossy(&cold.stderr)
     );
-    assert_eq!(fs::read_dir(&store).expect("store").count(), 1);
+    // One tick entry and one bar entry: the streaming source's ticks are
+    // cached too, so the later read reuses them.
+    assert_eq!(fs::read_dir(&store).expect("store").count(), 2);
     let warm = run();
     assert!(warm.status.success());
     assert_eq!(
