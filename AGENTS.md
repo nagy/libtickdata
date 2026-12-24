@@ -1,95 +1,102 @@
-# AGENTS.md — libtickdata
+# DOX framework
 
-## Purpose
+- DOX is highly performant AGENTS.md hierarchy installed here
+- Agent must follow DOX instructions across any edits
 
-Tick data behind one interface: a configured source kind produces `Tick`s, and
-the crate aggregates them into cached OHLCV bars. Rust 1.95, edition 2024.
-License: AGPL-3.0-or-later. Ships the `tickdata` crate and command, and an
-Emacs module wrapped by `tickdata.el`.
+## Core Contract
 
-## Layout
+- AGENTS.md files are binding work contracts for their subtrees
+- Work products, source materials, instructions, records, assets, and durable docs must stay understandable from the nearest applicable AGENTS.md plus every parent AGENTS.md above it
 
-- `crates/tickdata` — the library: tick and bar types, tick columns, timeframes,
-  config, the `demo` and `files` kinds, aggregation, the Nix-store cache (a
-  mapped tick entry per source, a mapped bar entry per timeframe) and the
-  process' parsed-series memo. The store, daemon, fingerprints and file-digest
-  memo come from `common_nix_store`; `cache.rs` owns tickdata's key fields and
-  archive names.
-- `crates/tickdata-cli` — the `tickdata` command; `testdata/` holds the golden
-  snapshots.
-- `crates/tickdata-module` — Emacs dynamic module.
-- `tickdata.el`, `test/` — the Elisp library and its ERT suite.
-- `skills/tickdata/` — the agent skill, installed by `installAgentSkills`
-  under `share/skills/<package>/tickdata/`.
-- `flake.nix` — package, checks, dev shells, treefmt, via `nagy/common`.
+## Read Before Editing
 
-## Build and test
+1. Read the root AGENTS.md
+2. Identify every file or folder you expect to touch
+3. Walk from the repository root to each target path
+4. Read every AGENTS.md found along each route
+5. If a parent AGENTS.md lists a child AGENTS.md whose scope contains the path, read that child and continue from there
+6. Use the nearest AGENTS.md as the local contract and parent docs for repo-wide rules
+7. If docs conflict, the closer doc controls local work details, but no child doc may weaken DOX
 
-- `nix flake check` — the gate.
-- `cargo test` — fast loop inside `nix develop`.
-- `nix fmt` — rustfmt, taplo, nixfmt.
+Do not rely on memory. Re-read the applicable DOX chain in the current session before editing.
 
-## Rules
+## Update After Editing
 
-- Public API types are the crate's own: `Tick`, `OhlcvBar`, `Timeframe`,
-  `Price`, `Quantity`. A dependency's type in a `pub` signature is a regression,
-  not a shortcut.
-- A kind whose output depends on an input outside its option table must add that
-  input to `cache::source_digest_with`. Enforced for the `files` kind by
-  `a_file_source_key_follows_the_bytes`; a new kind needs its own.
-- Prices are `Decimal` from parse to bar. `f64` crosses only in
-  `Price::from_f64`/`Quantity::from_f64`, at `TICK_SCALE_DP`, for sources that
-  compute in floats.
-- A tick carries the instant and the price. It has no size and no side, and a
-  bar's volume is zero: a `size` or `side` column in a vendor file is read and
-  dropped, never a reason to skip a row.
-- A tick series is two `i64` columns and one scale (`TickColumns`). A reader
-  takes a `TickSlice`; a `Vec<Tick>` exists only at the parse seam and in the
-  bindings. Widening a mantissa is exact or refused, never rounded, and one
-  series holds one instrument.
-- `Price` is strictly positive, `Quantity` non-negative, and `Symbol` non-empty
-  without whitespace. Their constructors return `Result`, and serde revalidates;
-  a feed row that breaks a rule is skipped, never wrapped.
-- A file kind's bare integer timestamp is nanoseconds unless `timestamp_unit`
-  says otherwise. Existing dumps came that way; a small value logs one warning.
-- `bars_extent_result` names why an extent missed (`CacheDisabled`, `NoStore`,
-  `NoKey`, `NoEntry`); the CLI must not collapse them into one hint.
-- A file-backed kind expands its globs once. The cache digest and the read take
-  the same path list, so an entry can never name bytes the run did not read.
-- The file-digest domain in `common_nix_store` moves with `hash_files` or
-  `Fingerprint`; without the bump a new hash pass would reuse an old stored
-  digest.
-- A source that already holds its ticks answers `TickSource::columns`; aggregate
-  that slice instead of cloning every tick through the iterator. `load_bars`
-  goes through `aggregate_columns`, the one kernel.
-- A file source never builds a `Vec<Tick>`: files parse in parallel into
-  columns, each is sorted on its own, and the merge folds them by
-  `(timestamp, file index)` straight into the series' columns.
-- `load_bars_as_of` is a read-time prefix: keep completed bars, rebuild only the
-  bucket the cut lands inside from surviving ticks, and write no cut-specific
-  cache entry.  A cut at a bucket edge drops that bucket.
-- A chained rung must share its target's bucket anchor: minute rungs are
-  epoch-aligned, weeks open on Monday, so `Weeks(n)` chains through `Weeks(1)`
-  rather than `Minutes(10080)`.
-- Never hold a lock across rayon work. A worker parked on a lock is a worker the
-  hash or the aggregation cannot use. Enforced by
-  `cache::tests::concurrent_digests_agree`.
-- Bump `CACHE_EPOCH` and the `MAGIC` version byte together when either archive
-  layout moves: the bar archive and the flat tick archive. rkyv's byte check
-  accepts both layouts, and the tick archive's header is read by hand.
-- A tick entry is keyed by the source digest and carries no timeframe; the
-  entry is the whole merged series, so every timeframe maps it. A bar entry
-  carries its timeframe *and* its bucket anchor: `Weeks(1)` and `Days(7)` are
-  different entries. Both live in the same store and neither is rooted.
-- Never store bytes under a digest the files stopped matching: validate after
-  parsing or aggregating and restart the load on a change.
-- The parsed series is memoized per file set for the life of the process
-  (`session.rs`), validated against the files' fingerprints. Bar series are
-  memoized per source and timeframe beside it, keyed by the content digest when
-  one exists and validated by stamps otherwise. Never hold either lock across
-  rayon work: a worker parked on a lock is a worker the read cannot use. One
-  caller parses or aggregates while others yield to rayon and recheck the memo,
-  so concurrent reads do not repeat the same work.
-- Regenerate the golden snapshots instead of hand-editing them; see
-  `crates/tickdata-cli/testdata/README.md`.
-- The elisp library stays a library: no modes, no keybindings.
+Every meaningful change requires a DOX pass before the task is done.
+
+Update the closest owning AGENTS.md when a change affects:
+
+- purpose, scope, ownership, or responsibilities
+- durable structure, contracts, workflows, or operating rules
+- required inputs, outputs, permissions, constraints, side effects, or artifacts
+- user preferences about behavior, communication, process, organization, or quality
+- AGENTS.md creation, deletion, move, rename, or index contents
+
+Update parent docs when parent-level structure, ownership, workflow, or child index changes. Update child docs when parent changes alter local rules. Remove stale or contradictory text immediately. Small edits that do not change behavior or contracts may leave docs unchanged, but the DOX pass still must happen.
+
+## Hierarchy
+
+- Root AGENTS.md is the DOX rail: project-wide instructions, global preferences, durable workflow rules, and the top-level Child DOX Index
+- Child AGENTS.md files own domain-specific instructions and their own Child DOX Index
+- Each parent explains what its direct children cover and what stays owned by the parent
+- The closer a doc is to the work, the more specific and practical it must be
+
+## Child Doc Shape
+
+- Create a child AGENTS.md when a folder becomes a durable boundary with its own purpose, rules, responsibilities, workflow, materials, or quality standards
+- Work Guidance must reflect the current standards of the project or user instructions; if there are no specific standards or instructions yet, leave it empty
+- Verification must reflect an existing check; if no verification framework exists yet, leave it empty and update it when one exists
+
+Default section order:
+- Purpose
+- Ownership
+- Local Contracts
+- Work Guidance
+- Verification
+- Child DOX Index
+
+## Style
+
+- Keep docs concise, current, and operational
+- Document stable contracts, not diary entries
+- Put broad rules in parent docs and concrete details in child docs
+- Prefer direct bullets with explicit names
+- Do not duplicate rules across many files unless each scope needs a local version
+- Delete stale notes instead of explaining history
+- Trim obvious statements, repeated rules, misplaced detail, and warnings for risks that no longer exist
+
+## Project Rails
+
+- `libtickdata` puts tick data behind one interface: a configured source `kind` produces `Tick`s, and the crate aggregates them into cached OHLCV bars. The workspace ships the `tickdata` Rust library, the `tickdata` command (`tickdata-cli`), and the Emacs dynamic module (`tickdata-module`) wrapped by the root `tickdata.el`. Rust 1.95, edition 2024, license AGPL-3.0-or-later.
+- Read `README.org` for the user-facing configuration, CLI, bars, cache, and Emacs workflows; read each source file's module docstring for its own design and invariants. Module docstrings win over these guides.
+- `tickdata.el` is a library, not a mode: it adds no modes and no keybindings. It loads the compiled module on first use, exposes `tickdata-*` functions, and re-signals module/configuration failures as `tickdata-error`.
+- The workspace gate is `nix flake check`: cargo tests, clippy, doctests, ERT, and lint. Run it before handoff. `nix fmt` runs nixfmt, rustfmt, and taplo through the common flake module.
+- `nix develop`, then `cargo test` is the fast loop; the default members are `crates/tickdata`, `crates/tickdata-cli`, and `crates/tickdata-module` (see root `Cargo.toml`). Use `nix develop .#emacs` for Elisp work.
+- `nix build` builds the CLI; `nix build .#tickdata-cli`, `.#tickdata-doc`, `.#tickdata-module`, and `.#tickdata-emacs` build the named outputs.
+- Formatting configuration lives in the `nagy/common` flake modules, not in a repo-local `rustfmt.toml`; let nixpkgs pin the compiler.
+- Root owns repo-level files directly: `README.org`, `Cargo.toml`, `Cargo.lock`, `flake.nix`, `flake.lock`, `tickdata.el`, `LICENSE`, `.gitignore`, and this rail. The `crates`, `test`, and `skills` subtrees are owned through their child AGENTS.md files.
+
+## Closeout
+
+1. Re-check changed paths against the DOX chain
+2. Update nearest owning docs and any affected parents or children
+3. Refresh every affected Child DOX Index
+4. Remove stale or contradictory text
+5. Run existing verification when relevant
+6. Report any docs intentionally left unchanged and why
+
+## User Preferences
+
+- Record durable behavior changes here or in the relevant child AGENTS.md.
+- Commit messages carry a conventional type (`feat`, `fix`, `refactor`, `docs`, `style`) with a module scope when the change belongs to one: `feat(module): …`, `docs: …`, `style: …`. Use one semantic commit per change.
+- Run `nix fmt` before committing.
+- Keep `README.org`, the agent skill, and binding docs current when CLI, config, or public library behavior changes.
+- Keep AGENTS.md docs concise, current, and operational; delete stale notes rather than explaining history.
+
+## Child DOX Index
+
+The root owns the repo-level files listed in Project Rails, including `tickdata.el`. These direct children own their subtrees:
+
+- `crates/AGENTS.md` — workspace crates, cross-crate boundaries, shared Rust conventions, and the per-crate child index.
+- `test/AGENTS.md` — the ERT suite for `tickdata.el`, module-path setup, and cache/environment test rules.
+- `skills/tickdata/AGENTS.md` — the agent skill and its reference docs, kept aligned with the current CLI/library/Emacs behavior.
