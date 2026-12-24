@@ -1161,10 +1161,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a creatable scratch directory");
         let path = dir.join("ticks.csv");
-        let csv = "timestamp,price,symbol\n\
-                   2024-01-01T00:00:00Z,100,ES\n\
-                   2024-01-01T00:00:30Z,not-a-price,ES\n\
-                   2024-01-01T00:01:00Z,101,ES\n";
+        let csv = "timestamp,price,symbol\n2024-01-01T00:00:00Z,100,ES\n2024-01-01T00:00:30Z,\
+                   not-a-price,ES\n2024-01-01T00:01:00Z,101,ES\n";
         std::fs::write(&path, csv).expect("a written file");
         let config = Config::parse(&format!(
             "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
