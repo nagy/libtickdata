@@ -30,7 +30,7 @@ use crate::{
     feed, session, shared_load,
     source::{SourceError, TickSource},
     tick::Timestamp,
-    tick_column::TickColumns,
+    tick_column::{TickColumns, TickSlice},
     timeframe::{Timeframe, chain_sub_timeframe},
 };
 
@@ -86,6 +86,46 @@ impl IntoIterator for BarSeries {
     }
 }
 
+/// A loaded tick series: the source's ticks as columns.
+///
+/// The handle keeps the mapped or in-memory columns alive; [`Self::slice`]
+/// borrows them without copying.
+#[derive(Debug, Clone)]
+pub struct TickSeries {
+    series: Arc<session::Series>,
+}
+
+impl TickSeries {
+    /// Wrap a loaded series.
+    pub(crate) const fn new(series: Arc<session::Series>) -> Self {
+        Self { series }
+    }
+
+    /// The series as a borrowed slice of columns.
+    #[must_use]
+    pub fn slice(&self) -> TickSlice<'_> {
+        self.series.slice()
+    }
+
+    /// Input rows the source skipped as malformed.
+    #[must_use]
+    pub fn skipped(&self) -> u64 {
+        self.series.skipped()
+    }
+
+    /// How many ticks the series holds.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.slice().len()
+    }
+
+    /// Whether the series holds no tick.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.slice().is_empty()
+    }
+}
+
 /// A bar series could not be loaded.
 #[derive(Debug, derive_more::Display, derive_more::Error, derive_more::From)]
 pub enum LoadError {
@@ -126,6 +166,95 @@ impl From<SourceError> for LoadError {
     fn from(error: SourceError) -> Self {
         Self::Bar(crate::bar::BarError::from(error))
     }
+}
+
+/// Load one configured source's tick series.
+///
+/// A cache hit maps the stored tick columns, a process memo hit borrows the
+/// series it already parsed, and a cold read parses, merges, sorts and writes
+/// the columns on the way past.  The returned handle keeps the columns alive.
+///
+/// # Errors
+///
+/// Returns [`LoadError::Config`] when the source cannot be built, and
+/// [`LoadError::Bar`] when the source or one of its ticks fails.
+///
+/// # Examples
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use tickdata::{Config, load_ticks};
+///
+/// let config = Config::load()?;
+/// let ticks = load_ticks(&config, "demo")?;
+/// println!("{} ticks, {} rows skipped", ticks.len(), ticks.skipped());
+/// # Ok(())
+/// # }
+/// ```
+pub fn load_ticks(config: &Config, name: &str) -> Result<TickSeries, LoadError> {
+    loop {
+        let prepared = prepare(config, name)?;
+        let series = load_ticks_prepared(config, name, &prepared)?;
+        if prepared.is_current(name) {
+            return Ok(series);
+        }
+    }
+}
+
+/// Load one configured source's tick series without reading or writing the
+/// bar/tick cache.
+///
+/// Still uses the process' parsed-series memo, like [`load_bars_uncached`].
+///
+/// # Errors
+///
+/// The same failures as [`load_ticks`], minus any cache failure.
+pub fn load_ticks_uncached(config: &Config, name: &str) -> Result<TickSeries, LoadError> {
+    loop {
+        let prepared = prepare_with_digest(config, name, false)?;
+        let series = load_ticks_prepared(config, name, &prepared)?;
+        if prepared.is_current(name) {
+            return Ok(series);
+        }
+    }
+}
+
+/// Load a prepared source's tick columns.
+fn load_ticks_prepared(
+    config: &Config,
+    name: &str,
+    prepared: &Prepared<'_>,
+) -> Result<TickSeries, LoadError> {
+    let source_config = config
+        .sources
+        .get(name)
+        .ok_or_else(|| ConfigError::UnknownSource {
+            name: name.to_owned(),
+        })?;
+    if source_config.kind == feed::KIND {
+        let source = match prepared.inputs.as_deref() {
+            Some(files) => {
+                feed::FileSource::from_inputs(name, source_config, files, prepared.digest.as_ref())
+                    .map_err(LoadError::from)?
+            }
+            None => feed::FileSource::from_config(name, source_config).map_err(LoadError::from)?,
+        };
+        return Ok(TickSeries::new(source.into_series()));
+    }
+    let mut source = config.build_source_with_inputs(
+        name,
+        prepared.inputs.as_deref(),
+        prepared.digest.as_ref(),
+    )?;
+    let mut ticks = Vec::new();
+    for tick in &mut *source {
+        ticks.push(tick?);
+    }
+    let skipped = source.skipped();
+    let columns = TickColumns::from_ticks(ticks).map_err(crate::bar::BarError::Columns)?;
+    Ok(TickSeries::new(Arc::new(session::Series::columns(
+        columns, skipped,
+    ))))
 }
 
 /// Load the bars of one configured source at `timeframe`.
@@ -1024,6 +1153,37 @@ mod tests {
             aggregate_columns(columns.as_slice(), timeframe).expect("aggregatable columns");
         let as_of = load_bars_as_of(&config, "demo", timeframe, cut).expect("a loadable source");
         assert_eq!(as_of.bars, expected);
+    }
+
+    #[test]
+    fn load_ticks_returns_the_series_and_its_skip_count() {
+        let dir = std::env::temp_dir().join(format!("tickdata-load-ticks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a creatable scratch directory");
+        let path = dir.join("ticks.csv");
+        let csv = "timestamp,price,symbol\n\
+                   2024-01-01T00:00:00Z,100,ES\n\
+                   2024-01-01T00:00:30Z,not-a-price,ES\n\
+                   2024-01-01T00:01:00Z,101,ES\n";
+        std::fs::write(&path, csv).expect("a written file");
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
+            path.display()
+        ))
+        .expect("a valid config");
+
+        let cached = load_ticks(&config, "ticks").expect("loadable ticks");
+        let direct = load_ticks_uncached(&config, "ticks").expect("loadable ticks");
+        assert_eq!(cached.len(), 2);
+        assert_eq!(cached.skipped(), 1);
+        assert_eq!(cached.slice().timestamps(), direct.slice().timestamps());
+        assert_eq!(cached.slice().mantissas(), direct.slice().mantissas());
+        assert_eq!(cached.slice().price_scale(), direct.slice().price_scale());
+        assert_eq!(direct.skipped(), 1);
+        let bars = load_bars(&config, "ticks", Timeframe::Minutes(1)).expect("loadable bars");
+        assert_eq!(bars.bars.len(), 2);
+        assert_eq!(bars.skipped, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

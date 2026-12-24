@@ -60,8 +60,8 @@ pub use bar::{
 };
 #[doc(inline)]
 pub use bars::{
-    BarSeries, ExtentError, LoadError, bars_extent, bars_extent_result, load_bars, load_bars_as_of,
-    load_bars_uncached,
+    BarSeries, ExtentError, LoadError, TickSeries, bars_extent, bars_extent_result, load_bars,
+    load_bars_as_of, load_bars_uncached, load_ticks, load_ticks_uncached,
 };
 #[doc(inline)]
 pub use cache::cache_enabled;

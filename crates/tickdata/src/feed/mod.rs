@@ -123,6 +123,11 @@ impl FileSource {
         Self::with_files(name, config, &options, files, digest)
     }
 
+    /// Give up the source's series handle.
+    pub(crate) fn into_series(self) -> Arc<Series> {
+        self.series
+    }
+
     /// Wrap the series `files` produce.
     fn with_files(
         name: &str,
