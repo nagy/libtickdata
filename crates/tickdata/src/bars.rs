@@ -1,19 +1,15 @@
-//! Loading a bar series: cache first, then the chain rung, then the ticks.
+//! Loading a bar series: cache first, then a cached standard lower rung, then the ticks.
 //!
 //! The cache is transparent: a hit returns exactly the bars aggregation would
 //! produce — including the count of input rows the read skipped — and every
 //! failure on the cache side is a miss.  A write happens on the way past, so the
 //! next process does not aggregate at all.
 //!
-//! A miss aggregates from the source's tick series, which has an entry of its
-//! own: the first run parses and sorts the files once and stores the columns, so
-//! a later timeframe maps the series and folds it into bars instead of reading
-//! the files again.
-//!
-//! [`load_bars`] aggregates **chained**: it builds each timeframe from the largest
-//! standard rung that tiles it exactly (see [`chain_sub_timeframe`]), then
-//! aggregates that result up.  The output matches a direct tick aggregation, and
-//! one cold load pre-warms the whole divisibility chain in the cache.
+//! A miss folds a cached lower rung from the standard ladder when one tiles the
+//! target exactly (see [`chain_sub_timeframe`]); a cold load aggregates directly
+//! and writes only the requested bar series.  Eligible Parquet file sets aggregate straight from row
+//! groups into bars without building or caching a tick series; other sources
+//! parse ticks, and a bar load never writes a tick cache entry.
 //!
 //! Within one process, bar series are memoized per source and timeframe beside
 //! the tick series, validated by content digest or file stamps.  Concurrent
@@ -233,10 +229,14 @@ fn load_ticks_prepared(
         })?;
     if source_config.kind == feed::KIND {
         let source = match prepared.inputs.as_deref() {
-            Some(files) => {
-                feed::FileSource::from_inputs(name, source_config, files, prepared.digest.as_ref())
-                    .map_err(|error| LoadError::Config(ConfigError::Source(error)))?
-            }
+            Some(files) => feed::FileSource::from_inputs(
+                name,
+                source_config,
+                files,
+                prepared.digest.as_ref(),
+                true,
+            )
+            .map_err(|error| LoadError::Config(ConfigError::Source(error)))?,
             None => feed::FileSource::from_config(name, source_config)
                 .map_err(|error| LoadError::Config(ConfigError::Source(error)))?,
         };
@@ -248,6 +248,7 @@ fn load_ticks_prepared(
         source_config,
         prepared.inputs.as_deref(),
         prepared.digest.as_ref(),
+        true,
     )
 }
 
@@ -259,6 +260,7 @@ fn load_streaming_ticks(
     source_config: &SourceConfig,
     inputs: Option<&[PathBuf]>,
     digest: Option<&Digest>,
+    write_ticks: bool,
 ) -> Result<TickSeries, LoadError> {
     let identity = source_identity(name, source_config, inputs, digest);
     let key = identity.as_ref().map(|identity| identity.key.clone());
@@ -284,14 +286,14 @@ fn load_streaming_ticks(
             gate
         }),
     ) else {
-        let (columns, skipped) = read_streaming_columns(config, name, inputs, digest)?;
+        let (columns, skipped) = read_streaming_columns(config, name, inputs, digest, write_ticks)?;
         return Ok(TickSeries::new(Arc::new(session::Series::columns(
             columns, skipped,
         ))));
     };
     loop {
         if let Some(series) = session::get(&key, &stamps) {
-            if let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
+            if write_ticks && let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
                 cache::store_ticks(digest, columns, series.skipped());
             }
             return Ok(TickSeries::new(series));
@@ -302,15 +304,16 @@ fn load_streaming_ticks(
         };
         // Another caller may have published while we waited for the gate.
         if let Some(series) = session::get(&key, &stamps) {
-            if let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
+            if write_ticks && let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
                 cache::store_ticks(digest, columns, series.skipped());
             }
             drop(leader);
             return Ok(TickSeries::new(series));
         }
-        match read_streaming_columns(config, name, inputs, digest) {
+        match read_streaming_columns(config, name, inputs, digest, write_ticks) {
             Ok((columns, skipped)) => {
-                let series = if let Some(digest) = digest
+                let series = if write_ticks
+                    && let Some(digest) = digest
                     && cache::store_ticks(digest, &columns, skipped)
                     && let Some(mapped) = cache::try_load_ticks(digest)
                 {
@@ -336,8 +339,9 @@ fn read_streaming_columns(
     name: &str,
     inputs: Option<&[PathBuf]>,
     digest: Option<&Digest>,
+    write_ticks: bool,
 ) -> Result<(TickColumns, u64), LoadError> {
-    let mut source = config.build_source_with_inputs(name, inputs, digest)?;
+    let mut source = config.build_source_with_inputs(name, inputs, digest, write_ticks)?;
     let columns = if let Some(columns) = source.columns() {
         TickColumns::from_parts(
             columns.timestamps().to_vec(),
@@ -359,8 +363,10 @@ fn read_streaming_columns(
 /// Load the bars of one configured source at `timeframe`.
 ///
 /// A cache hit returns the stored series and the count of skipped rows it was
-/// written with.  On a miss the series is aggregated (from a smaller cached rung
-/// when one tiles the timeframe) and written back.
+/// written with.  On a miss the series is aggregated from the largest cached
+/// standard lower rung that tiles the timeframe, or directly from Parquet row
+/// groups or ticks; only the requested bar entry is written back, never a tick
+/// entry.
 ///
 /// # Errors
 ///
@@ -694,7 +700,7 @@ fn rebuild_straddling_bar(
     open: Timestamp,
     cut_ns: i128,
 ) -> Result<Option<OhlcvBar>, LoadError> {
-    let mut source = config.build_source_with_inputs(name, inputs, digest)?;
+    let mut source = config.build_source_with_inputs(name, inputs, digest, false)?;
     if let Some(columns) = source.columns() {
         let open_ns = open.as_nanosecond();
         let end = columns
@@ -856,17 +862,16 @@ fn load_bars_direct(
                     })?;
             if source_config.kind == feed::KIND {
                 if let Some(files) = inputs
-                    && let Some((bars, skipped)) =
-                        feed::try_load_bars(source_config, files, timeframe)?
+                    && let Some((bars, skipped)) = direct_bars(source_config, files, timeframe)?
                 {
                     return Ok(BarSeries { bars, skipped });
                 }
-                let mut source = config.build_source_with_inputs(name, inputs, None)?;
+                let mut source = config.build_source_with_inputs(name, inputs, None, false)?;
                 let bars = aggregate_source(&mut source, timeframe)?;
                 let skipped = source.skipped();
                 return Ok(BarSeries { bars, skipped });
             }
-            let series = load_streaming_ticks(config, name, source_config, inputs, None)?;
+            let series = load_streaming_ticks(config, name, source_config, inputs, None, false)?;
             let bars = aggregate_columns(series.slice(), timeframe)?;
             Ok(BarSeries {
                 bars,
@@ -877,8 +882,8 @@ fn load_bars_direct(
     )
 }
 
-/// [`load_bars`] with the digest already computed, so one cold load hashes the
-/// source definition once instead of once per rung.
+/// [`load_bars`] with the digest already computed, and a read-only lookup of a
+/// cached lower rung when one exists.
 fn load_bars_inner(
     config: &Config,
     name: &str,
@@ -894,20 +899,11 @@ fn load_bars_inner(
             if let Some((bars, skipped)) = cache::try_load(digest, timeframe) {
                 return Ok(BarSeries { bars, skipped });
             }
-            // A rung only pays when its own entry may hit; with no store it is a second
-            // pass over bars nobody will keep.
-            if cache::store_available()
-                && let Some(sub) = chain_sub_timeframe(timeframe)
+            if cache::cache_enabled()
+                && cache::store_available()
+                && let Some(series) = load_cached_rung(config, name, timeframe, digest, inputs)?
             {
-                let chained = load_bars_inner(config, name, sub, digest, inputs, identity)?;
-                let bars = aggregate_bars(chained.bars, timeframe)?;
-                if digest_current(config, name, inputs, digest) {
-                    cache::store_cached(digest, timeframe, &bars, chained.skipped);
-                }
-                return Ok(BarSeries {
-                    bars,
-                    skipped: chained.skipped,
-                });
+                return Ok(series);
             }
             let source_config =
                 config
@@ -916,13 +912,23 @@ fn load_bars_inner(
                     .ok_or_else(|| ConfigError::UnknownSource {
                         name: name.to_owned(),
                     })?;
+            if source_config.kind == feed::KIND
+                && let Some(files) = inputs
+                && let Some((bars, skipped)) = direct_bars(source_config, files, timeframe)?
+            {
+                if digest_current(config, name, inputs, digest) {
+                    cache::store_cached(digest, timeframe, &bars, skipped);
+                }
+                return Ok(BarSeries { bars, skipped });
+            }
             let (bars, skipped) = if source_config.kind == feed::KIND {
-                let mut source = config.build_source_with_inputs(name, inputs, Some(digest))?;
+                let mut source =
+                    config.build_source_with_inputs(name, inputs, Some(digest), false)?;
                 let bars = aggregate_source(&mut source, timeframe)?;
                 (bars, source.skipped())
             } else {
                 let series =
-                    load_streaming_ticks(config, name, source_config, inputs, Some(digest))?;
+                    load_streaming_ticks(config, name, source_config, inputs, Some(digest), false)?;
                 let bars = aggregate_columns(series.slice(), timeframe)?;
                 (bars, series.skipped())
             };
@@ -933,6 +939,43 @@ fn load_bars_inner(
         },
         || digest_current(config, name, inputs, digest),
     )
+}
+
+/// Aggregate an eligible Parquet file set directly, reporting a source setup
+/// error the same way the general source path does.
+fn direct_bars(
+    source_config: &SourceConfig,
+    files: &[PathBuf],
+    timeframe: Timeframe,
+) -> Result<Option<(Vec<OhlcvBar>, u64)>, LoadError> {
+    feed::try_load_bars(source_config, files, timeframe)
+        .map_err(|error| LoadError::Config(ConfigError::Source(error)))
+}
+
+/// Fold the largest cached standard lower rung that tiles `timeframe`, when one
+/// exists.
+///
+/// A miss writes nothing: a cold load stores only the requested series rather
+/// than pre-warming the whole divisibility chain.
+fn load_cached_rung(
+    config: &Config,
+    name: &str,
+    timeframe: Timeframe,
+    digest: &Digest,
+    inputs: Option<&[PathBuf]>,
+) -> Result<Option<BarSeries>, LoadError> {
+    let mut rung = chain_sub_timeframe(timeframe);
+    while let Some(sub) = rung {
+        if let Some((bars, skipped)) = cache::try_load(digest, sub) {
+            let bars = aggregate_bars(bars, timeframe)?;
+            if digest_current(config, name, inputs, digest) {
+                cache::store_cached(digest, timeframe, &bars, skipped);
+            }
+            return Ok(Some(BarSeries { bars, skipped }));
+        }
+        rung = chain_sub_timeframe(sub);
+    }
+    Ok(None)
 }
 
 /// Whether the source still hashes to the digest a cache write would name.
@@ -1068,7 +1111,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_source_writes_one_tick_entry_for_every_timeframe() {
+    fn a_file_source_bar_load_writes_only_its_bars() {
         use std::fmt::Write as _;
 
         let dir = std::env::temp_dir().join(format!("tickdata-bars-ticks-{}", std::process::id()));
@@ -1095,22 +1138,83 @@ mod tests {
 
         let first = load_bars(&config, "ticks", Timeframe::Minutes(1)).expect("a loadable source");
         assert_eq!(first.bars.len(), 10);
-        let mapped = cache::try_load_ticks(&digest).expect("the tick entry the load writes");
-        assert_eq!(mapped.slice().len(), 10);
-        assert_eq!(
-            mapped.slice().price(0).expect("a valid price").as_f64(),
-            100.0
+        assert!(
+            cache::try_load(&digest, Timeframe::Minutes(1)).is_some(),
+            "the cold bar load writes its bar entry"
+        );
+        assert!(
+            cache::try_load_ticks(&digest).is_none(),
+            "a bar load must not write a tick entry"
         );
 
-        // A second timeframe reuses that series instead of reading the file
-        // again, and answers exactly what a direct aggregation does.
         let chained =
             load_bars(&config, "ticks", Timeframe::Minutes(5)).expect("a loadable source");
         let direct =
             load_bars_uncached(&config, "ticks", Timeframe::Minutes(5)).expect("a loadable source");
         assert_eq!(chained, direct);
         assert_eq!(chained.bars.len(), 2);
+        assert!(cache::try_load(&digest, Timeframe::Minutes(5)).is_some());
+        assert!(cache::try_load(&digest, Timeframe::Minutes(1)).is_some());
+        assert!(cache::try_load_ticks(&digest).is_none());
         std::fs::remove_dir_all(&dir).expect("a removable scratch directory");
+    }
+
+    #[test]
+    fn a_direct_path_option_error_is_a_config_error() {
+        let dir =
+            std::env::temp_dir().join(format!("tickdata-bars-bad-option-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a creatable scratch directory");
+        let path = dir.join("ticks.csv");
+        std::fs::write(&path, "timestamp,price\n2024-01-01T00:00:00Z,100\n")
+            .expect("a written file");
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\nbogus = 1\n",
+            path.display()
+        ))
+        .expect("a valid tomlish config");
+        for error in [
+            load_bars(&config, "ticks", Timeframe::Minutes(1)).unwrap_err(),
+            load_bars_uncached(&config, "ticks", Timeframe::Minutes(1)).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, LoadError::Config(ConfigError::Source(_))),
+                "{error:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("a removable scratch directory");
+    }
+
+    #[test]
+    fn a_cold_chained_load_stores_only_the_requested_series() {
+        let config = Config::parse(
+            r#"
+            [sources.lazy]
+            kind = "demo"
+            symbol = "LAZY"
+            count = 900
+            interval_ms = 1000
+            start = "2024-01-01T00:00:00Z"
+            "#,
+        )
+        .expect("a valid config");
+        let source = &config.sources["lazy"];
+        let digest = cache::source_digest_with("lazy", source, None).expect("a digest");
+        let bars = load_bars(&config, "lazy", Timeframe::Minutes(15)).expect("a loadable source");
+        assert!(!bars.is_empty());
+        assert!(cache::try_load(&digest, Timeframe::Minutes(15)).is_some());
+        assert!(cache::try_load(&digest, Timeframe::Minutes(5)).is_none());
+        assert!(cache::try_load(&digest, Timeframe::Minutes(1)).is_none());
+        assert!(
+            cache::try_load_ticks(&digest).is_none(),
+            "a bar load must not write a tick entry"
+        );
+
+        let half_hour = load_bars(&config, "lazy", Timeframe::Minutes(30)).expect("loadable");
+        let direct = load_bars_uncached(&config, "lazy", Timeframe::Minutes(30)).expect("loadable");
+        assert_eq!(half_hour, direct);
+        assert!(cache::try_load(&digest, Timeframe::Minutes(30)).is_some());
+        assert!(cache::try_load(&digest, Timeframe::Minutes(5)).is_none());
+        assert!(cache::try_load(&digest, Timeframe::Minutes(1)).is_none());
     }
 
     #[test]

@@ -44,7 +44,9 @@
 //! symbol, and direct bar loads aggregate clean, sorted, disjoint Parquet row
 //! groups straight into bars without building the tick series at all.  Both
 //! fall back to the general path whenever their proofs do not hold, so values,
-//! warnings, skipped counts, and errors stay identical.
+//! warnings, skipped counts, and errors stay identical.  Bar loads run with
+//! tick caching off and write only their own bar entry; explicit tick loads
+//! still keep the tick cache.
 //!
 //! Before any file is opened the read asks the store for the series' tick entry
 //! (see [`crate::cache`]) and the process' session memo (see
@@ -116,23 +118,24 @@ impl FileSource {
     pub fn from_config(name: &str, config: &SourceConfig) -> Result<Self, SourceError> {
         let options = FileOptions::from_config(config)?;
         let files = inputs(config)?;
-        Self::with_files(name, config, &options, &files, None)
+        Self::with_files(name, config, &options, &files, None, false)
     }
 
     /// Read the file set the caller already expanded.
     ///
     /// The cache key and the read must name the same files, so the loader takes
     /// the list instead of expanding the globs a second time.  `digest` is that
-    /// key, when the caller computed one: it is what names the tick entry in the
-    /// store.
+    /// key, when the caller computed one: it names the tick entry in the store,
+    /// and `write_ticks` says whether a fresh parse should write that entry.
     pub(crate) fn from_inputs(
         name: &str,
         config: &SourceConfig,
         files: &[PathBuf],
         digest: Option<&Digest>,
+        write_ticks: bool,
     ) -> Result<Self, SourceError> {
         let options = FileOptions::from_config(config)?;
-        Self::with_files(name, config, &options, files, digest)
+        Self::with_files(name, config, &options, files, digest, write_ticks)
     }
 
     /// Give up the source's series handle.
@@ -147,6 +150,7 @@ impl FileSource {
         options: &FileOptions<'_>,
         files: &[PathBuf],
         digest: Option<&Digest>,
+        write_ticks: bool,
     ) -> Result<Self, SourceError> {
         if files.is_empty() {
             return Err(SourceError::invalid_option(
@@ -156,7 +160,7 @@ impl FileSource {
         }
         Ok(Self {
             name: name.to_owned(),
-            series: read(name, config, options, files, digest)?,
+            series: read(name, config, options, files, digest, write_ticks)?,
             index: 0,
         })
     }
@@ -202,7 +206,7 @@ impl Iterator for FileSource {
 }
 
 /// The series `files` produce: the store's, the session's, or a fresh parse that
-/// is written back to both.
+/// is written back to both when `write_ticks` is set.
 ///
 /// The store is asked first when the caller has a digest: it is
 /// content-addressed, so a hit is the content the caller named, while the memo's
@@ -214,6 +218,7 @@ fn read(
     options: &FileOptions<'_>,
     files: &[PathBuf],
     digest: Option<&Digest>,
+    write_ticks: bool,
 ) -> Result<Arc<Series>, SourceError> {
     let key = session_key(files, options, digest);
     let gate = gate_key(&key);
@@ -227,7 +232,15 @@ fn read(
             return Ok(series);
         }
         if let Some(series) = session::get(&key, &stamps) {
-            return Ok(session_hit(name, config, files, digest, &stamps, series));
+            return Ok(session_hit(
+                name,
+                config,
+                files,
+                digest,
+                &stamps,
+                series,
+                write_ticks,
+            ));
         }
         let Some(leader) = shared_load::take(gate.clone()) else {
             shared_load::wait_for_leader();
@@ -246,12 +259,20 @@ fn read(
                 return Ok(series);
             }
             if let Some(series) = session::get(&key, &stamps) {
-                let series = session_hit(name, config, files, digest, &stamps, series);
+                let series = session_hit(name, config, files, digest, &stamps, series, write_ticks);
                 drop(leader);
                 return Ok(series);
             }
-            let (series, current) =
-                parse_and_store(name, config, options, files, digest, &key, stamps)?;
+            let (series, current) = parse_and_store(
+                name,
+                config,
+                options,
+                files,
+                digest,
+                &key,
+                stamps,
+                write_ticks,
+            )?;
             if !current && digest.is_none() {
                 continue;
             }
@@ -284,8 +305,10 @@ fn session_hit(
     digest: Option<&Digest>,
     stamps: &[Fingerprint],
     series: Arc<Series>,
+    write_ticks: bool,
 ) -> Arc<Series> {
-    if snapshot_matches(name, config, files, digest, stamps)
+    if write_ticks
+        && snapshot_matches(name, config, files, digest, stamps)
         && let (Some(digest), Some(columns)) = (digest, series.own_columns())
     {
         cache::store_ticks(digest, columns, series.skipped());
@@ -294,6 +317,11 @@ fn session_hit(
 }
 
 /// Parse the files, then serve the series from its own mapping when possible.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parse context already crosses read and snapshot validation; write_ticks is one \
+              flag"
+)]
 fn parse_and_store(
     name: &str,
     config: &SourceConfig,
@@ -302,6 +330,7 @@ fn parse_and_store(
     digest: Option<&Digest>,
     key: &[u8],
     stamps: Vec<Fingerprint>,
+    write_ticks: bool,
 ) -> Result<(Arc<Series>, bool), SourceError> {
     let (columns, skipped) = read_sources(files, options)?;
     if !snapshot_matches(name, config, files, digest, &stamps) {
@@ -309,7 +338,8 @@ fn parse_and_store(
     }
     // Write the series, then serve it from its own mapping: the buffer the parse
     // built drops, and the columns become page cache.
-    if let Some(digest) = digest
+    if write_ticks
+        && let Some(digest) = digest
         && cache::store_ticks(digest, &columns, skipped)
         && let Some(mapped) = cache::try_load_ticks(digest)
     {
@@ -1402,6 +1432,22 @@ mod tests {
         assert_eq!(bars.bars, expected);
         assert_eq!(bars.bars, direct.0);
         assert_eq!(bars.skipped, 0);
+
+        let inputs = inputs(&config.sources["ticks"]).expect("one listed file");
+        let digest = cache::source_digest_with("ticks", &config.sources["ticks"], Some(&inputs))
+            .expect("a digest");
+        let cached =
+            crate::load_bars(&config, "ticks", Timeframe::Minutes(15)).expect("loadable bars");
+        assert_eq!(cached.bars, expected);
+        assert_eq!(cached.skipped, 0);
+        assert!(
+            cache::try_load(&digest, Timeframe::Minutes(15)).is_some(),
+            "the cached load writes the requested bar entry"
+        );
+        assert!(
+            cache::try_load_ticks(&digest).is_none(),
+            "the cached direct path must not write a tick entry"
+        );
     }
 
     #[test]

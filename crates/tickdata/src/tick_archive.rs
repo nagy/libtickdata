@@ -7,8 +7,8 @@
 //!
 //! # Why not rkyv
 //!
-//! The bar and resolved-shaped entries are rkyv archives, and this one
-//! deliberately is not.  rkyv stores integers through its own endian-tagged
+//! The bar archive is a rkyv archive, and this one deliberately is not.
+//! rkyv stores integers through its own endian-tagged
 //! wrappers, so an archived column reads as a slice of wrappers and every access
 //! has to convert, which is fine for the bar archive, whose reader decodes into
 //! bars anyway.  Here the point is a mapping whose bytes *are* the columns: a
@@ -38,7 +38,10 @@
 //! [`MappedTicks`] hand out slices that live as long as the mapping instead of a
 //! copy.
 
+use std::mem::MaybeUninit;
+
 use common_nix_store::Mapping;
+use rayon::prelude::*;
 
 use crate::{
     tick::Symbol,
@@ -87,13 +90,46 @@ pub fn encode(columns: &TickColumns, skipped: u64) -> Option<Vec<u8>> {
     bytes.extend_from_slice(&u64::try_from(len).ok()?.to_le_bytes());
     bytes.extend_from_slice(symbol.as_bytes());
     bytes.resize(columns_at, 0);
-    for timestamp in columns.as_slice().timestamps() {
-        bytes.extend_from_slice(&timestamp.to_le_bytes());
+    {
+        let spare = bytes.spare_capacity_mut();
+        let column_bytes = len.checked_mul(8)?;
+        let (timestamps, prices) = spare.split_at_mut(column_bytes);
+        write_column(
+            &mut timestamps[..column_bytes],
+            columns.as_slice().timestamps(),
+        );
+        write_column(&mut prices[..column_bytes], columns.as_slice().mantissas());
     }
-    for mantissa in columns.as_slice().mantissas() {
-        bytes.extend_from_slice(&mantissa.to_le_bytes());
+    // SAFETY: the header and any alignment padding are initialized above, and
+    // `write_column` filled every byte of both `len * 8`-byte column ranges in
+    // the spare capacity before setting the length to the exact body size.
+    #[allow(
+        unsafe_code,
+        reason = "both columns fill the spare capacity exactly before the length is set"
+    )]
+    unsafe {
+        bytes.set_len(body);
     }
     Some(bytes)
+}
+
+/// Fill `out` with the little-endian bytes of `values`, one eight-byte slot per
+/// value.
+fn write_column(out: &mut [MaybeUninit<u8>], values: &[i64]) {
+    fn write_one(chunk: &mut [MaybeUninit<u8>], value: i64) {
+        for (slot, byte) in chunk.iter_mut().zip(value.to_le_bytes()) {
+            slot.write(byte);
+        }
+    }
+    if values.len() < (1 << 16) {
+        out.chunks_mut(8)
+            .zip(values)
+            .for_each(|(chunk, value)| write_one(chunk, *value));
+        return;
+    }
+    out.par_chunks_mut(8)
+        .zip(values.par_iter())
+        .for_each(|(chunk, value)| write_one(chunk, *value));
 }
 
 /// Decode a blob into owned columns plus the load's malformed-row count.
@@ -265,6 +301,27 @@ mod tests {
         );
         assert_eq!(decoded.as_slice().mantissa(0), 25_912_900);
         assert_eq!(decoded.as_slice().mantissa(1), 25_912_955);
+    }
+
+    #[test]
+    fn a_large_entry_round_trips_through_the_parallel_fill() {
+        let count = (1 << 16) + 7;
+        let timestamps: Vec<i64> = (0..count)
+            .map(|i| i64::try_from(i).unwrap() * 1_000_000)
+            .collect();
+        let mantissas: Vec<i64> = (0..count)
+            .map(|i| 10_000 + i64::try_from(i).unwrap())
+            .collect();
+        let symbol = Symbol::new("BIG").expect("a valid symbol");
+        let columns =
+            TickColumns::from_parts(timestamps.clone(), mantissas.clone(), 2, Some(symbol));
+        let blob = encode(&columns, 5).expect("encodes");
+        let (decoded, skipped) = decode(&blob).expect("decodes");
+        assert_eq!(skipped, 5);
+        assert_eq!(decoded.len(), count);
+        assert_eq!(decoded.as_slice().timestamps(), timestamps.as_slice());
+        assert_eq!(decoded.as_slice().mantissas(), mantissas.as_slice());
+        assert_eq!(decoded.price_scale(), 2);
     }
 
     #[test]

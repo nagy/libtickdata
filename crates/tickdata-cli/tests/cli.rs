@@ -564,9 +564,16 @@ step = 0.00000001
         "stderr: {}",
         String::from_utf8_lossy(&cold.stderr)
     );
-    // One tick entry and one bar entry: the streaming source's ticks are
-    // cached too, so the later read reuses them.
-    assert_eq!(fs::read_dir(&store).expect("store").count(), 2);
+    // One bar entry: a bar load no longer writes the parsed tick series too.
+    let entries: Vec<_> = fs::read_dir(&store)
+        .expect("store")
+        .map(|entry| entry.expect("a readable entry").file_name())
+        .collect();
+    assert_eq!(entries.len(), 1, "one bar entry, no tick entry");
+    assert!(
+        entries[0].to_string_lossy().ends_with("-tickdata-ohlcv-1m"),
+        "{entries:?}"
+    );
     let warm = run();
     assert!(warm.status.success());
     assert_eq!(

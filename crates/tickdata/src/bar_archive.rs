@@ -8,9 +8,11 @@
 //!
 //! - bars are grouped into [`CHUNK_BARS`]-sized chunks, so a chunk decodes on
 //!   its own thread and the whole series never has to be one allocation;
-//! - a column inside a chunk is a packed vector of mantissas plus one scale, so
-//!   a price costs eight bytes rather than the sixteen a [`Decimal`] takes, and
-//!   a pass that reads one field strides eight bytes instead of a whole bar;
+//! - a column inside a chunk is a packed vector of mantissas, with one price
+//!   scale and one volume scale for the whole series, so a price costs eight
+//!   bytes rather than the sixteen a [`Decimal`] takes;
+//! - a bar stores only its opening instant: the closing edge is the opening
+//!   edge plus the timeframe length the caller already knows;
 //! - a zero mantissa is `Quantity::zero()` on the way out, which reconstructs
 //!   the aggregator's exact zero without a per-column scale rule;
 //! - the archive carries the series' own edges, so the extent needs no decoded
@@ -37,6 +39,7 @@ use tracing::warn;
 use crate::{
     bar::OhlcvBar,
     tick::{Price, Quantity, Symbol, Timestamp},
+    timeframe::Timeframe,
 };
 
 /// The first field of every archive this module writes, version-tagged.
@@ -51,7 +54,7 @@ use crate::{
 /// rkyv writes the root object at the *end* of the buffer, so this is not a
 /// prefix of the blob: an archive is recognised by validating it, and the field
 /// is the cheap self-check that the validation landed on ours.
-const MAGIC: &[u8; 7] = b"TDTBAR\x02";
+const MAGIC: &[u8; 7] = b"TDTBAR\x03";
 
 /// Bars per archived chunk.
 ///
@@ -68,101 +71,134 @@ struct BarArchive {
     /// Rows the source skipped on the way to these bars, so a cache hit reports
     /// what a cold read would.
     skipped: u64,
+    /// The series' instrument, stored once because a series holds one.
+    symbol: String,
+    /// The scale every price mantissa in the series is expressed in.
+    price_scale: u32,
+    /// The scale every volume mantissa in the series is expressed in.
+    volume_scale: u32,
     /// The bars, in time order.
     chunks: Vec<BarChunk>,
 }
 
 /// One chunk of bars, column by column.
 ///
-/// Every price in a chunk shares [`Self::price_scale`] and every volume shares
-/// [`Self::volume_scale`]; the symbol is stored once because a series holds one
-/// instrument.  A mantissa is eight bytes: the value is a rescaled [`Decimal`]
-/// mantissa, and an entry whose mantissa does not fit an `i64` is not written
-/// (the caller then runs uncached).
+/// A mantissa is eight bytes: the value is a rescaled [`Decimal`] mantissa, and
+/// an entry whose mantissa does not fit an `i64` is not written (the caller then
+/// runs uncached).  The closing edge is reconstructed from the opening edge and
+/// the timeframe length, since every stored bar is snapped to its bucket edges.
 #[derive(Archive, Serialize, Deserialize)]
 struct BarChunk {
-    symbol: String,
-    price_scale: u32,
-    volume_scale: u32,
     opens: Vec<i64>,
     highs: Vec<i64>,
     lows: Vec<i64>,
     closes: Vec<i64>,
     volumes: Vec<i64>,
     ts_opens: Vec<i64>,
-    ts_closes: Vec<i64>,
     tick_counts: Vec<u64>,
 }
 
 /// Serialize `bars` into a cache entry blob, or `None` when a mantissa does not
-/// fit the eight bytes a column entry takes.
+/// fit the eight bytes a column entry takes, the series spans instruments, or a
+/// bar's close is not its opening instant plus the timeframe length.
 ///
 /// Each column is written at the widest scale its values carry, and narrower
 /// values are rescaled up, which never rounds.  The whole entry is written at
 /// once, so the store path is atomic: a reader that finds the path finds every
 /// bar.
-pub fn encode(bars: &[OhlcvBar], skipped: u64) -> Option<Vec<u8>> {
-    let chunks = chunks_of(bars)?;
+pub fn encode(
+    bars: &[OhlcvBar],
+    timeframe: Timeframe,
+    skipped: u64,
+) -> Option<rkyv::util::AlignedVec<16>> {
+    let length = timeframe.to_nanos()?;
+    let (symbol, price_scale, volume_scale, chunks) = chunks_of(bars, length)?;
     let archive = BarArchive {
         magic: *MAGIC,
         skipped,
+        symbol,
+        price_scale,
+        volume_scale,
         chunks,
     };
-    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&archive).ok()?;
-    Some(bytes.to_vec())
+    rkyv::to_bytes::<rkyv::rancor::Error>(&archive).ok()
 }
 
-/// The entry's chunks, or `None` when a mantissa overflows a column entry.
-fn chunks_of(bars: &[OhlcvBar]) -> Option<Vec<BarChunk>> {
-    let price_scale = max_scale(bars.iter().flat_map(|b| {
-        [
-            b.open.value(),
-            b.high.value(),
-            b.low.value(),
-            b.close.value(),
-        ]
-    }))?;
-    // A series whose volumes are all zero has no scale to take; every mantissa is
-    // then zero and any scale reconstructs it.
-    let volume_scale = max_scale(
-        bars.iter()
-            .map(|b| b.volume.value())
-            .filter(|v| !v.is_zero()),
-    )
-    .unwrap_or(0);
-
-    let mut chunks = Vec::with_capacity(bars.len().div_ceil(CHUNK_BARS));
-    for chunk in bars.chunks(CHUNK_BARS) {
-        chunks.push(BarChunk::of(chunk, price_scale, volume_scale)?);
+/// The series' common fields and chunks, or `None` when the series spans
+/// instruments, a bar's close disagrees with its bucket, or a mantissa overflows
+/// a column entry.
+fn chunks_of(bars: &[OhlcvBar], length: i64) -> Option<(String, u32, u32, Vec<BarChunk>)> {
+    let first = bars.first()?;
+    let symbol = first.symbol.as_str().to_owned();
+    if bars.par_iter().any(|bar| bar.symbol.as_str() != symbol) {
+        return None;
     }
-    Some(chunks)
+    let (price_scale, volume_scale) = bars
+        .par_iter()
+        .map(|bar| {
+            let price = [
+                bar.open.value().scale(),
+                bar.high.value().scale(),
+                bar.low.value().scale(),
+                bar.close.value().scale(),
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+            // A series whose volumes are all zero has no scale to take; every
+            // mantissa is then zero and any scale reconstructs it.
+            let volume = bar.volume.value();
+            let volume_scale = if volume.is_zero() { 0 } else { volume.scale() };
+            (price, volume_scale)
+        })
+        .reduce(
+            || (0, 0),
+            |left, right| (left.0.max(right.0), left.1.max(right.1)),
+        );
+    let chunks = bars
+        .par_chunks(CHUNK_BARS)
+        .map(|chunk| BarChunk::of(chunk, price_scale, volume_scale, length))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Option<Vec<_>>>()?;
+    Some((symbol, price_scale, volume_scale, chunks))
 }
 
 impl BarChunk {
     /// One chunk's columns, rescaled to the entry's two scales; `None` when a
-    /// mantissa does not fit the eight bytes a column entry takes.
-    fn of(bars: &[OhlcvBar], price_scale: u32, volume_scale: u32) -> Option<Self> {
-        let symbol = bars
-            .first()
-            .map_or_else(String::new, |b| b.symbol.as_str().to_owned());
+    /// mantissa does not fit the eight bytes a column entry takes or a bar's
+    /// edges disagree with the timeframe.
+    fn of(bars: &[OhlcvBar], price_scale: u32, volume_scale: u32, length: i64) -> Option<Self> {
+        let len = bars.len();
+        let mut opens = Vec::with_capacity(len);
+        let mut highs = Vec::with_capacity(len);
+        let mut lows = Vec::with_capacity(len);
+        let mut closes = Vec::with_capacity(len);
+        let mut volumes = Vec::with_capacity(len);
+        let mut ts_opens = Vec::with_capacity(len);
+        let mut tick_counts = Vec::with_capacity(len);
+        for bar in bars {
+            let ts_open = i64::try_from(bar.ts_open.as_nanosecond()).ok()?;
+            let ts_close = i64::try_from(bar.ts_close.as_nanosecond()).ok()?;
+            if ts_close != ts_open.checked_add(length)? {
+                return None;
+            }
+            opens.push(mantissa_at(bar.open.value(), price_scale)?);
+            highs.push(mantissa_at(bar.high.value(), price_scale)?);
+            lows.push(mantissa_at(bar.low.value(), price_scale)?);
+            closes.push(mantissa_at(bar.close.value(), price_scale)?);
+            volumes.push(mantissa_at(bar.volume.value(), volume_scale)?);
+            ts_opens.push(ts_open);
+            tick_counts.push(bar.tick_count);
+        }
         Some(Self {
-            symbol,
-            price_scale,
-            volume_scale,
-            opens: mantissas(bars.iter().map(|b| b.open.value()), price_scale)?,
-            highs: mantissas(bars.iter().map(|b| b.high.value()), price_scale)?,
-            lows: mantissas(bars.iter().map(|b| b.low.value()), price_scale)?,
-            closes: mantissas(bars.iter().map(|b| b.close.value()), price_scale)?,
-            volumes: mantissas(bars.iter().map(|b| b.volume.value()), volume_scale)?,
-            ts_opens: bars
-                .iter()
-                .map(|b| i64::try_from(b.ts_open.as_nanosecond()).ok())
-                .collect::<Option<Vec<_>>>()?,
-            ts_closes: bars
-                .iter()
-                .map(|b| i64::try_from(b.ts_close.as_nanosecond()).ok())
-                .collect::<Option<Vec<_>>>()?,
-            tick_counts: bars.iter().map(|b| b.tick_count).collect(),
+            opens,
+            highs,
+            lows,
+            closes,
+            volumes,
+            ts_opens,
+            tick_counts,
         })
     }
 }
@@ -170,13 +206,15 @@ impl BarChunk {
 /// The first bar's open and the last bar's close, without decoding a bar.
 ///
 /// The archive is written in time order, so the edges are the first chunk's
-/// first timestamp and the last chunk's last one.
+/// first opening instant and the last chunk's last opening instant plus the
+/// timeframe length.
 #[must_use]
-pub fn extent(blob: &[u8]) -> Option<(i64, i64)> {
+pub fn extent(blob: &[u8], timeframe: Timeframe) -> Option<(i64, i64)> {
+    let length = timeframe.to_nanos()?;
     with_archive(blob, |archived| {
-        let first = archived.chunks.first()?.ts_opens.first()?;
-        let last = archived.chunks.last()?.ts_closes.last()?;
-        Some((first.to_native(), last.to_native()))
+        let first = archived.chunks.first()?.ts_opens.first()?.to_native();
+        let last = archived.chunks.last()?.ts_opens.last()?.to_native();
+        Some((first, last.checked_add(length)?))
     })
     .flatten()
 }
@@ -212,15 +250,21 @@ fn aligned<T>(bytes: &[u8], read: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> 
 /// The chunks decode in parallel into one allocation, written straight into the
 /// slice it will keep, so the output is the series the aggregation wrote whatever
 /// the core count.
-pub fn decode(blob: &[u8]) -> Option<(Vec<OhlcvBar>, u64)> {
-    with_archive(blob, decode_archive).flatten()
+pub fn decode(blob: &[u8], timeframe: Timeframe) -> Option<(Vec<OhlcvBar>, u64)> {
+    let length = timeframe.to_nanos()?;
+    with_archive(blob, |archived| decode_archive(archived, length)).flatten()
 }
 
 /// Every bar of a validated archive, and the count it recorded.
-fn decode_archive(archived: &ArchivedBarArchive) -> Option<(Vec<OhlcvBar>, u64)> {
+fn decode_archive(archived: &ArchivedBarArchive, length: i64) -> Option<(Vec<OhlcvBar>, u64)> {
+    let symbol = Symbol::new(archived.symbol.as_str()).ok()?;
+    let price_scale = archived.price_scale.to_native();
+    let volume_scale = archived.volume_scale.to_native();
     let chunks: Vec<&ArchivedBarChunk> = archived.chunks.iter().collect();
-    let decoded: Vec<Option<Vec<OhlcvBar>>> =
-        chunks.par_iter().map(|chunk| decode_chunk(chunk)).collect();
+    let decoded: Vec<Option<Vec<OhlcvBar>>> = chunks
+        .par_iter()
+        .map(|chunk| decode_chunk(chunk, &symbol, price_scale, volume_scale, length))
+        .collect();
     Some((assemble(decoded)?, archived.skipped.to_native()))
 }
 
@@ -270,7 +314,13 @@ fn assemble(decoded: Vec<Option<Vec<OhlcvBar>>>) -> Option<Vec<OhlcvBar>> {
 }
 
 /// One chunk's bars, in order.
-fn decode_chunk(chunk: &ArchivedBarChunk) -> Option<Vec<OhlcvBar>> {
+fn decode_chunk(
+    chunk: &ArchivedBarChunk,
+    symbol: &Symbol,
+    price_scale: u32,
+    volume_scale: u32,
+    length: i64,
+) -> Option<Vec<OhlcvBar>> {
     // rkyv's byte check validates each vector on its own, so a damaged blob can
     // still present columns that disagree about how many bars there are.  The
     // columns are indexed together below, so a disagreement must be refused here:
@@ -282,16 +332,12 @@ fn decode_chunk(chunk: &ArchivedBarChunk) -> Option<Vec<OhlcvBar>> {
         chunk.closes.len(),
         chunk.volumes.len(),
         chunk.ts_opens.len(),
-        chunk.ts_closes.len(),
         chunk.tick_counts.len(),
     ];
     if columns.iter().any(|&n| n != len) {
         warn!("ignoring a bar cache chunk whose columns disagree at {len} bars");
         return None;
     }
-    let symbol = Symbol::new(chunk.symbol.as_str()).ok()?;
-    let price_scale = chunk.price_scale.to_native();
-    let volume_scale = chunk.volume_scale.to_native();
     let mut bars = Vec::with_capacity(len);
     for i in 0..len {
         let price = |mantissa: i64| -> Option<Price> {
@@ -300,6 +346,8 @@ fn decode_chunk(chunk: &ArchivedBarChunk) -> Option<Vec<OhlcvBar>> {
                 .and_then(|decimal| Price::new(decimal).ok())
         };
         let volume = chunk.volumes[i].to_native();
+        let ts_open = chunk.ts_opens[i].to_native();
+        let ts_close = ts_open.checked_add(length)?;
         bars.push(OhlcvBar {
             symbol: symbol.clone(),
             open: price(chunk.opens[i].to_native())?,
@@ -317,34 +365,29 @@ fn decode_chunk(chunk: &ArchivedBarChunk) -> Option<Vec<OhlcvBar>> {
                     Quantity::new(decimal).ok()?
                 }
             },
-            ts_open: instant(chunk.ts_opens[i].to_native())?,
-            ts_close: instant(chunk.ts_closes[i].to_native())?,
+            ts_open: instant(ts_open)?,
+            ts_close: instant(ts_close)?,
             tick_count: chunk.tick_counts[i].to_native(),
         });
     }
     Some(bars)
 }
 
-/// The widest scale among `values`, so every value is representable at it by
-/// rescaling up — which never rounds.
+/// A nanosecond count as an instant.
 fn instant(nanos: i64) -> Option<Timestamp> {
     Timestamp::from_nanosecond(i128::from(nanos)).ok()
 }
 
-fn max_scale(values: impl IntoIterator<Item = Decimal>) -> Option<u32> {
-    values.into_iter().map(|value| value.scale()).max()
-}
-
-/// The exact mantissas of `values` expressed at `scale` (zero values stay zero),
-/// or `None` when one of them does not fit the eight bytes a column entry takes.
-fn mantissas(values: impl IntoIterator<Item = Decimal>, scale: u32) -> Option<Vec<i64>> {
-    values
-        .into_iter()
-        .map(|mut d| {
-            d.rescale(scale);
-            i64::try_from(d.mantissa()).ok()
-        })
-        .collect()
+/// `value` expressed as an `i64` mantissa at `scale` (zero values stay zero),
+/// or `None` when it does not fit a column entry.
+///
+/// `scale` is the widest scale in the series, so this only widens.
+fn mantissa_at(value: Decimal, scale: u32) -> Option<i64> {
+    if value.is_zero() {
+        return Some(0);
+    }
+    let factor = 10i128.checked_pow(scale.checked_sub(value.scale())?)?;
+    i64::try_from(value.mantissa().checked_mul(factor)?).ok()
 }
 
 #[cfg(test)]
@@ -385,10 +428,13 @@ mod tests {
         // Past two chunk boundaries, so the chunk list is not a single element
         // and the concatenation is not the identity by construction.
         let bars = minutes(1_767_225_600 * 1_000_000_000, 2 * CHUNK_BARS + 7);
-        let blob = encode(&bars, 0).expect("cacheable bars");
+        let blob = encode(&bars, Timeframe::Minutes(1), 0).expect("cacheable bars");
         let chunks = with_archive(&blob, |archived| archived.chunks.len()).expect("an archive");
         assert_eq!(chunks, 3);
-        assert_eq!(decode(&blob).expect("an archive").0, bars);
+        assert_eq!(
+            decode(&blob, Timeframe::Minutes(1)).expect("an archive").0,
+            bars
+        );
     }
 
     #[test]
@@ -398,8 +444,8 @@ mod tests {
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
         bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(15_000, 3))
             .expect("a non-negative quantity");
-        let blob = encode(&bars, 0).expect("cacheable bars");
-        let (decoded, skipped) = decode(&blob).expect("an archive");
+        let blob = encode(&bars, Timeframe::Minutes(1), 0).expect("cacheable bars");
+        let (decoded, skipped) = decode(&blob, Timeframe::Minutes(1)).expect("an archive");
         assert_eq!(skipped, 0);
         assert_eq!(decoded[0].volume, Quantity::zero());
         assert_eq!(decoded[0].volume.value().scale(), 0);
@@ -413,8 +459,11 @@ mod tests {
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
         bars[1].close =
             Price::new(Decimal::from_i128_with_scale(10_055_500, 8)).expect("a positive price");
-        let blob = encode(&bars, 0).expect("cacheable bars");
-        assert_eq!(decode(&blob).expect("an archive").0, bars);
+        let blob = encode(&bars, Timeframe::Minutes(1), 0).expect("cacheable bars");
+        assert_eq!(
+            decode(&blob, Timeframe::Minutes(1)).expect("an archive").0,
+            bars
+        );
     }
 
     #[test]
@@ -424,11 +473,14 @@ mod tests {
             Quantity::new(Decimal::from_i128_with_scale(37, 1)).expect("a non-negative quantity");
         bars[1].volume = Quantity::new(Decimal::from_i128_with_scale(123_456_789, 8))
             .expect("a non-negative quantity");
-        let blob = encode(&bars, 0).expect("cacheable bars");
-        assert_eq!(decode(&blob).expect("an archive").0, bars);
+        let blob = encode(&bars, Timeframe::Minutes(1), 0).expect("cacheable bars");
+        assert_eq!(
+            decode(&blob, Timeframe::Minutes(1)).expect("an archive").0,
+            bars
+        );
         // A gap-fill series has no scale to take and every mantissa is zero.
         assert!(
-            encode(&minutes(0, 2), 0).is_some(),
+            encode(&minutes(0, 2), Timeframe::Minutes(1), 0).is_some(),
             "all-zero volumes are cacheable"
         );
     }
@@ -440,7 +492,22 @@ mod tests {
         let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
         bars[0].open = Price::new(Decimal::from_i128_with_scale(i128::from(i64::MAX) + 1, 0))
             .expect("a positive price");
-        assert!(encode(&bars, 0).is_none());
+        assert!(encode(&bars, Timeframe::Minutes(1), 0).is_none());
+    }
+
+    #[test]
+    fn a_mixed_symbol_series_is_not_cacheable() {
+        let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
+        bars[1].symbol = Symbol::new("OTHER").expect("a valid symbol");
+        assert!(encode(&bars, Timeframe::Minutes(1), 0).is_none());
+    }
+
+    #[test]
+    fn a_bar_whose_close_disagrees_with_the_timeframe_is_not_cacheable() {
+        let mut bars = minutes(1_767_225_600 * 1_000_000_000, 2);
+        bars[0].ts_close =
+            instant(1_767_225_600 * 1_000_000_000 + MIN_NS + 1).expect("a valid instant");
+        assert!(encode(&bars, Timeframe::Minutes(1), 0).is_none());
     }
 
     #[test]
@@ -452,11 +519,14 @@ mod tests {
         let mut archive = BarArchive {
             magic: *MAGIC,
             skipped: 0,
-            chunks: vec![BarChunk::of(&bars, 2, 0).unwrap()],
+            symbol: "TEST".to_owned(),
+            price_scale: 2,
+            volume_scale: 0,
+            chunks: vec![BarChunk::of(&bars, 2, 0, MIN_NS).unwrap()],
         };
         archive.chunks[0].tick_counts.pop();
         let blob = rkyv::to_bytes::<rkyv::rancor::Error>(&archive).unwrap();
-        assert!(decode(&blob).is_none());
+        assert!(decode(&blob, Timeframe::Minutes(1)).is_none());
     }
 
     #[test]
@@ -465,7 +535,7 @@ mod tests {
         // read copies a misaligned buffer into an aligned one rather than calling
         // the entry corrupt.
         let bars = minutes(1_767_225_600 * 1_000_000_000, 4);
-        let blob = encode(&bars, 0).expect("cacheable bars");
+        let blob = encode(&bars, Timeframe::Minutes(1), 0).expect("cacheable bars");
         let mut shifted = vec![0u8];
         shifted.extend_from_slice(&blob);
         let misaligned = &shifted[1..];
@@ -474,12 +544,14 @@ mod tests {
                 .is_multiple_of(std::mem::align_of::<ArchivedBarArchive>())
         );
         assert_eq!(
-            decode(misaligned).expect("an archive").0,
+            decode(misaligned, Timeframe::Minutes(1))
+                .expect("an archive")
+                .0,
             bars,
             "a misaligned blob reads the same bars"
         );
         assert_eq!(
-            extent(misaligned),
+            extent(misaligned, Timeframe::Minutes(1)),
             Some((
                 i64::try_from(bars[0].ts_open.as_nanosecond()).unwrap(),
                 i64::try_from(bars[3].ts_close.as_nanosecond()).unwrap()
@@ -490,15 +562,15 @@ mod tests {
     #[test]
     fn a_damaged_blob_is_a_miss_not_a_panic() {
         let bars = minutes(1_767_225_600 * 1_000_000_000, 8);
-        let blob = encode(&bars, 0).expect("cacheable bars");
+        let blob = encode(&bars, Timeframe::Minutes(1), 0).expect("cacheable bars");
         let half = &blob[..blob.len() / 2];
-        assert!(decode(half).is_none());
+        assert!(decode(half, Timeframe::Minutes(1)).is_none());
         let mut flipped = blob.clone();
         let last = flipped.len() - 1;
         flipped[last] ^= 0xff;
         // Whatever the byte check makes of it, the answer is a miss or a decoded
         // entry — never a panic.
-        let _ = decode(&flipped);
+        let _ = decode(&flipped, Timeframe::Minutes(1));
     }
 
     #[test]
@@ -509,10 +581,10 @@ mod tests {
         // byte check will *not* catch the change, because two layouts of the same
         // shape both validate.
         let bars = minutes(1_767_225_600 * 1_000_000_000, 3);
-        let blob = encode(&bars, 0).expect("cacheable bars");
+        let blob = encode(&bars, Timeframe::Minutes(1), 0).expect("cacheable bars");
         assert_eq!(
-            common_nix_store::hex_digest(&Sha256::digest(&blob).into()),
-            "8e8f52ba0daf89b30605ee9d269d8f1dfbfdeb7b023afb3224a04a6e799535b9",
+            common_nix_store::hex_digest(&Sha256::digest(&blob[..]).into()),
+            "8d23b3bc15fec8061d4ea61fb43d03bd13eb5446b68fe5ac314df7d3c0e0cd99",
             "archive layout moved: bump MAGIC's version byte and CACHE_EPOCH"
         );
     }
@@ -522,18 +594,21 @@ mod tests {
         // A cache hit reports what the cold read would have: the rows the
         // source could not parse.
         let bars = minutes(1_767_225_600 * 1_000_000_000, 2);
-        let blob = encode(&bars, 7).expect("cacheable bars");
-        assert_eq!(decode(&blob).expect("an archive"), (bars, 7));
+        let blob = encode(&bars, Timeframe::Minutes(1), 7).expect("cacheable bars");
+        assert_eq!(
+            decode(&blob, Timeframe::Minutes(1)).expect("an archive"),
+            (bars, 7)
+        );
     }
 
     #[test]
     fn extent_is_the_first_open_and_the_last_close() {
         let bars = minutes(1_767_225_600 * 1_000_000_000, 2 * CHUNK_BARS + 7);
-        let blob = encode(&bars, 0).expect("cacheable bars");
+        let blob = encode(&bars, Timeframe::Minutes(1), 0).expect("cacheable bars");
         let first = bars.first().unwrap();
         let last = bars.last().unwrap();
         assert_eq!(
-            extent(&blob),
+            extent(&blob, Timeframe::Minutes(1)),
             Some((
                 i64::try_from(first.ts_open.as_nanosecond()).unwrap(),
                 i64::try_from(last.ts_close.as_nanosecond()).unwrap()

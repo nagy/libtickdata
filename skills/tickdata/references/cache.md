@@ -14,8 +14,12 @@ command; `nix store gc` reclaims entries.
   entries.
 - A **tick entry** is the parsed merged series per source, named
   `tickdata-ticks`, carrying no timeframe. It stores two `i64` columns (timestamp
-  and price mantissa) and one scale for the whole series. Every bar timeframe
-  for that source can map it and aggregate from page cache.
+  and price mantissa) and one scale for the whole series. It is written by
+  explicit tick loads, not by bar loads; the general tick path can still map an
+  existing entry and aggregate from page cache. A bar load writes only the bar
+  entry it requested, reusing a cached standard lower rung when one tiles the
+  timeframe rather than pre-warming the chain; eligible Parquet file sets aggregate
+  straight from row groups without a tick series.
 - A file-backed source's digest covers its name, kind, option table, and the
   content of every file it reads. Globs are expanded once per load so the key
   and the read name the same files. The content digest is memoized in process

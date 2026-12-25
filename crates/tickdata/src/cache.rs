@@ -354,7 +354,8 @@ pub fn try_load_ticks(digest: &Digest) -> Option<MappedTicks> {
 ///
 /// Best-effort like every cache write: the caller already holds the columns, so
 /// a store that refuses the write reports once and the answer stands.  An empty
-/// series is not cached.
+/// series is not cached.  Bar loads never call this; only explicit tick loads
+/// write a tick entry.
 pub fn store_ticks(digest: &Digest, columns: &TickColumns, skipped: u64) -> bool {
     if columns.is_empty() {
         return false;
@@ -379,7 +380,7 @@ pub fn try_load(digest: &Digest, timeframe: Timeframe) -> Option<(Vec<OhlcvBar>,
     let key = key(digest, timeframe)?;
     let name = series_entry_name(timeframe);
     cache.get_with(&key, &name, |mapping| {
-        bar_archive::decode(mapping.as_slice())
+        bar_archive::decode(mapping.as_slice(), timeframe)
     })
 }
 
@@ -395,7 +396,7 @@ pub fn try_load_extent(digest: &Digest, timeframe: Timeframe) -> Option<(i64, i6
     let key = key(digest, timeframe)?;
     let name = series_entry_name(timeframe);
     cache.get_with(&key, &name, |mapping| {
-        bar_archive::extent(mapping.as_slice())
+        bar_archive::extent(mapping.as_slice(), timeframe)
     })
 }
 
@@ -403,8 +404,8 @@ pub fn try_load_extent(digest: &Digest, timeframe: Timeframe) -> Option<(i64, i6
 ///
 /// Best-effort: a write the store refuses is reported once and then dropped.  A
 /// cache entry is an optimization, so a stopped daemon or a keyed-out client must
-/// not fail a command that already has its answer.  An empty series, or one
-/// whose decimal mantissa does not fit a column entry, is not cached at all.
+/// not fail a command that already has its answer.  An empty series, or one the
+/// archive cannot represent exactly, is not cached at all.
 pub fn store_cached(digest: &Digest, timeframe: Timeframe, bars: &[OhlcvBar], skipped: u64) {
     if bars.is_empty() {
         return;
@@ -412,14 +413,14 @@ pub fn store_cached(digest: &Digest, timeframe: Timeframe, bars: &[OhlcvBar], sk
     let Some(cache) = cache() else {
         return;
     };
-    let Some(bytes) = bar_archive::encode(bars, skipped) else {
+    let Some(bytes) = bar_archive::encode(bars, timeframe, skipped) else {
         warn_once_unencodable("bar");
         return;
     };
     let Some(key) = key(digest, timeframe) else {
         return;
     };
-    cache.put(&key, &series_entry_name(timeframe), &bytes);
+    cache.put(&key, &series_entry_name(timeframe), &bytes[..]);
 }
 
 /// Report once that a series is too wide to cache.
@@ -438,8 +439,8 @@ fn warn_once_unencodable(what: &str) {
     };
     warned.call_once(|| {
         warn!(
-            "a {what} series carries a value wider than a 64-bit mantissa, so it is not cached; \
-             every run aggregates it again"
+            "a {what} series cannot be encoded into the cache columns, so it is not cached; every \
+             run recomputes it"
         );
     });
 }
@@ -626,11 +627,14 @@ mod tests {
             crate::Price::from_f64(100.0).expect("a finite price"),
         )];
         let bars = crate::bar::aggregate_slice(&ticks, timeframe).unwrap();
-        let blob = bar_archive::encode(&bars, 0).expect("cacheable bars");
-        store.write(&path, &blob).unwrap();
+        let blob = bar_archive::encode(&bars, timeframe, 0).expect("cacheable bars");
+        store.write(&path, &blob[..]).unwrap();
 
         let mapping = store.map(&path).unwrap().expect("the written mapping");
-        assert_eq!(bar_archive::decode(mapping.as_slice()), Some((bars, 0)));
+        assert_eq!(
+            bar_archive::decode(mapping.as_slice(), timeframe),
+            Some((bars, 0))
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

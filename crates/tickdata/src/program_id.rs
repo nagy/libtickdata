@@ -16,13 +16,15 @@ pub const GIT_REV: &str = env!("TICKDATA_GIT_REV");
 /// Manual cache epoch.
 ///
 /// Bump to invalidate every cached bar series without a new commit.
+/// Epoch 5: the bar archive moved its symbol and scales to the archive root and
+/// dropped the derived `ts_close` column.
 /// Epoch 4: cache storage moved to `common-nix-store`; the key framing and the
 /// file-digest stamps changed, so old entries cannot be read.
 /// Epoch 3: a tick carries no size, so a bar's volume is zero, and a tick
 /// series has an entry of its own.
 /// Epoch 2: the archive carries the source's skipped-row count.
 /// Epoch 1: the first bar archive layout.
-pub const CACHE_EPOCH: u32 = 4;
+pub const CACHE_EPOCH: u32 = 5;
 
 /// The identity every cache key starts with.
 ///

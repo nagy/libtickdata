@@ -25,9 +25,11 @@ Zero counts and unknown units are rejected.
 - Aggregation is associative over aligned buckets. A larger timeframe built
   from smaller cached rungs equals aggregating the ticks directly.
 
-`load_bars` (used by the CLI and bindings) aggregates chained: each timeframe
-is built from the largest standard rung that tiles it exactly, then aggregated
-up. One cold load can therefore pre-warm `1m -> 5m -> 15m -> 1h`.
+`load_bars` (used by the CLI and bindings) reuses the largest cached standard
+lower rung that tiles the requested timeframe exactly, then aggregates it up. A cold miss
+aggregates directly and stores only the requested timeframe; it does not
+pre-warm other rungs or write a tick entry. Eligible Parquet file sets aggregate
+straight from row groups into bars.
 
 ## As-of reads
 

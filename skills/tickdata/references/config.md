@@ -110,7 +110,7 @@ than being skipped.
 | `TICKDATA_SOURCE_<NAME>__KIND` | Set or create a source's kind |
 | `TICKDATA_SOURCE_<NAME>__<OPTION>` | Set one source option as a string |
 | `TICKDATA_DIGEST_STORE` | Directory holding content-digest stamps (default `$XDG_CACHE_HOME/tickdata/digest-stamps`) |
-| `TICKDATA_DISABLE_CACHE` | Any value disables the bar cache |
+| `TICKDATA_DISABLE_CACHE` | Any value disables the cache |
 
 `<NAME>` is the configured source name upper-cased with every non-alphanumeric
 character replaced by `_`. `<OPTION>` is the option name upper-cased, separated

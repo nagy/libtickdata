@@ -74,7 +74,7 @@ Environment variables override the file and can define sources the file does not
 | ~TICKDATA_SOURCE_<NAME>__KIND~     | set or create a source kind                                                                        |
 | ~TICKDATA_SOURCE_<NAME>__<OPTION>~ | set one option as a string                                                                         |
 | ~TICKDATA_DIGEST_STORE~            | directory holding the input-content digest stamps (default ~$XDG_CACHE_HOME/tickdata/digest-stamps~) |
-| ~TICKDATA_DISABLE_CACHE~           | any value turns the bar cache off                                                                  |
+| ~TICKDATA_DISABLE_CACHE~           | any value turns the cache off                                                                      |
 
 ~<NAME>~ is the configured source name upper-cased with non-alphanumeric characters replaced by ~_~.
 A source created from the environment alone gets the lower-cased name, so ~TICKDATA_SOURCE_MY_FEED__KIND=demo~ creates ~my_feed~.
@@ -126,7 +126,7 @@ An empty series is not cached.
 ~load_bars_as_of(&config, source, timeframe, at)~ returns the series as it stood at ~at~: ticks before ~at~ survive, a bar straddling the cut is rebuilt as a forming bar, and a cut at a bucket edge drops that bucket.
 The cut is a read-time view and writes no cache entry.
 
-Bar and parsed-tick entries live in the Nix store.
+Bar entries live in the Nix store; parsed-tick entries are written by explicit tick loads and cached bar loads write only the requested bar timeframe.
 ~--no-cache~ aggregates from ticks for one command, and ~TICKDATA_DISABLE_CACHE=1~ turns the cache off.
 A client that is not in ~trusted-users~ sees one warning from the daemon and runs uncached.
 
