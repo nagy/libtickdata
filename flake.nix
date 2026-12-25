@@ -16,7 +16,6 @@
 
   outputs =
     inputs@{
-      self,
       flake-parts,
       crane,
       common,
@@ -42,27 +41,7 @@
           ...
         }:
         let
-          baseCraneLib = crane.mkLib pkgs;
-
-          # The source identity feeds `program_id` and every cache key. Inject it
-          # only on derivations that compile the workspace, never in the shared
-          # `nagy.rust.env`: a changing env var there would change the dependency
-          # derivations on every source edit and force cargo to rebuild the graph.
-          sourceIdentity = self.narHash;
-          withSourceIdentity =
-            drv:
-            drv.overrideAttrs (_: {
-              TICKDATA_GIT_REV = sourceIdentity;
-            });
-          craneLib = baseCraneLib.overrideScope (
-            _final: prev: {
-              buildPackage = args: withSourceIdentity (prev.buildPackage args);
-              cargoClippy = args: withSourceIdentity (prev.cargoClippy args);
-              cargoDoc = args: withSourceIdentity (prev.cargoDoc args);
-              cargoDocTest = args: withSourceIdentity (prev.cargoDocTest args);
-              cargoTest = args: withSourceIdentity (prev.cargoTest args);
-            }
-          );
+          craneLib = crane.mkLib pkgs;
 
           # Manifest paths key the crane outputs; crane itself reads the
           # names, versions and descriptions from these files.

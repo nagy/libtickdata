@@ -2,8 +2,8 @@
 //!
 //! The build bakes the program id into every cache key, so a program change
 //! invalidates cached bars. The id carries the source identity (from
-//! [`GIT_REV`], injected by `build.rs` or the flake), the build profile, the
-//! target architecture, and a manual epoch.
+//! [`GIT_REV`], resolved by `build.rs`), the build profile, the target
+//! architecture, and a manual epoch.
 
 use std::fmt::Write as _;
 
