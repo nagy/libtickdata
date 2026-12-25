@@ -394,7 +394,7 @@ struct OpenSpan {
 }
 
 /// The price a positive mantissa names at the series scale.
-fn price_of_mantissa(mantissa: i64, scale: u32) -> Price {
+pub(crate) fn price_of_mantissa(mantissa: i64, scale: u32) -> Price {
     let decimal = Decimal::try_from_i128_with_scale(i128::from(mantissa), scale)
         .expect("a positive tick mantissa fits a decimal");
     Price::new(decimal.normalize()).expect("a positive tick mantissa is a price")
@@ -557,7 +557,7 @@ fn finish(mut bars: Vec<OhlcvBar>, timeframe: Timeframe) -> Result<Vec<OhlcvBar>
 
 /// Rescale a bar to at least [`BAR_SCALE_DP`] places.  Rescaling only adds
 /// digits, so no value changes.
-fn normalize_bar(bar: &mut OhlcvBar) {
+pub(crate) fn normalize_bar(bar: &mut OhlcvBar) {
     bar.open = normalize_price(bar.open);
     bar.high = normalize_price(bar.high);
     bar.low = normalize_price(bar.low);

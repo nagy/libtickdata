@@ -7,17 +7,29 @@
 //! counted, exactly like a malformed CSV row.  Row groups decode in parallel
 //! and are combined in file order, so warnings keep file-relative row numbers
 //! and come out in file order.
+//!
+//! The general row path projects only the price, timestamp, and symbol columns.
+//! A simple required-column schema (non-null `Decimal128`/`Int64` price,
+//! nanosecond timestamp, and a symbol either absent or proven constant by footer
+//! statistics) takes the direct column path; clean, sorted, disjoint files can
+//! go further and aggregate row groups straight into bars.  Both fast paths
+//! fall back to the row path on anything they cannot prove.
 
-use std::{fs::File, path::Path, time::SystemTime};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use arrow_array::{
     Array, Decimal128Array, Float64Array, Int64Array, LargeStringArray, PrimitiveArray,
     StringArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, types::ArrowPrimitiveType,
 };
-use arrow_schema::{DataType, Schema};
-use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+use arrow_schema::{DataType, Schema, TimeUnit};
+use parquet::arrow::{
+    ProjectionMask,
+    arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
 };
 use rayon::prelude::*;
 use rust_decimal::Decimal;
@@ -28,8 +40,10 @@ use super::{
     TimestampUnit, fold_row_symbol, symbol_mismatch,
 };
 use crate::{
+    bar::{OhlcvBar, normalize_bar, price_of_mantissa},
     source::SourceError,
-    tick::{Price, Symbol, TICK_SCALE_DP},
+    tick::{Price, Quantity, Symbol, TICK_SCALE_DP, Timestamp},
+    timeframe::Timeframe,
 };
 
 /// The column positions resolved once per file.
@@ -37,6 +51,18 @@ struct Columns {
     price: usize,
     time: usize,
     symbol: Option<usize>,
+    roots: Vec<usize>,
+    price_root: usize,
+    time_root: usize,
+    symbol_root: Option<usize>,
+}
+
+/// One Parquet file decoded straight into the tick column shape.
+pub(super) struct LoadedColumns {
+    pub(super) timestamps: Vec<i64>,
+    pub(super) mantissas: Vec<i64>,
+    pub(super) scale: u32,
+    pub(super) symbol: Option<Symbol>,
 }
 
 /// One row group's place in the file and its row offset.
@@ -163,11 +189,28 @@ fn resolve_columns(
         ),
         None => None,
     };
+    let mut roots: Vec<usize> = Vec::with_capacity(3);
+    if let Some(symbol) = symbol {
+        roots.push(symbol);
+    }
+    roots.push(price);
+    roots.push(time);
+    roots.sort_unstable();
+    let projected = |original: usize| {
+        roots
+            .iter()
+            .position(|root| *root == original)
+            .expect("projected column")
+    };
     Ok((
         Columns {
-            price,
-            time,
-            symbol,
+            price: projected(price),
+            time: projected(time),
+            symbol: symbol.map(projected),
+            roots,
+            price_root: price,
+            time_root: time,
+            symbol_root: symbol,
         },
         option_symbol,
     ))
@@ -274,8 +317,11 @@ fn load_row_group(
     options: &FileOptions<'_>,
     symbol: Option<Symbol>,
 ) -> Result<Chunk, SourceError> {
+    let projection =
+        ProjectionMask::roots(metadata.parquet_schema(), columns.roots.iter().copied());
     let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata.clone())
         .with_row_groups(vec![group.index])
+        .with_projection(projection)
         .build()
         .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
     let mut sink = RowSink {
@@ -664,6 +710,617 @@ impl<'a> Text<'a> {
             Self::Large(values) => (!values.is_null(row)).then(|| values.value(row).trim()),
         }
     }
+}
+
+/// Fast-path price column kind.
+#[derive(Clone, Copy)]
+enum FastPrice {
+    Decimal128,
+    Int64,
+}
+
+/// What the fast column path needs from the file schema.
+struct FastPlan {
+    price: FastPrice,
+    price_pos: usize,
+    time_pos: usize,
+    roots: Vec<usize>,
+    scale: u32,
+}
+
+/// One row group's decoded columns.
+struct ColumnChunk {
+    timestamps: Vec<i64>,
+    mantissas: Vec<i64>,
+}
+
+/// Read one Parquet file directly into tick columns when the schema allows it.
+///
+/// `None` means the caller should take the general row path: the file has a
+/// schema, price type, timestamp type, nullable columns, or symbol column this
+/// fast path does not prove, or a row needs the general skip/warning path.
+/// The fast path requires non-nullable `price` + `timestamp` columns and, when
+/// the file carries a symbol column, footer statistics proving every row's
+/// symbol is the configured one.
+pub(super) fn try_load_columns(
+    path: &Path,
+    options: &FileOptions<'_>,
+) -> Result<Option<LoadedColumns>, SourceError> {
+    loop {
+        let file = File::open(path)
+            .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+        let snapshot = FileSnapshot::of(&file, path)?;
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())
+            .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+        let (columns, option_symbol) = resolve_columns(metadata.schema(), path, options)?;
+        let Some(plan) = fast_plan(&metadata, &columns, option_symbol.as_ref()) else {
+            return Ok(None);
+        };
+        let (row_groups, total_rows) = row_groups(metadata.metadata());
+        let handles = row_group_handles(path, file, row_groups.len())?;
+        if handles.iter().any(|handle| !snapshot.matches(handle)) {
+            continue;
+        }
+        let parts: Vec<Result<Option<ColumnChunk>, SourceError>> = row_groups
+            .into_par_iter()
+            .zip(handles.into_par_iter())
+            .map(|(group, handle)| load_row_group_columns(path, handle, &metadata, group, &plan))
+            .collect();
+        let mut timestamps = Vec::with_capacity(total_rows);
+        let mut mantissas = Vec::with_capacity(total_rows);
+        for part in parts {
+            let Some(chunk) = part? else {
+                return Ok(None);
+            };
+            timestamps.extend_from_slice(&chunk.timestamps);
+            mantissas.extend_from_slice(&chunk.mantissas);
+        }
+        if timestamps.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(LoadedColumns {
+            timestamps,
+            mantissas,
+            scale: plan.scale,
+            symbol: option_symbol,
+        }));
+    }
+}
+
+/// Resolve the fast-path shape, or `None` to fall back to the row path.
+fn fast_plan(
+    metadata: &ArrowReaderMetadata,
+    columns: &Columns,
+    option_symbol: Option<&Symbol>,
+) -> Option<FastPlan> {
+    let schema = metadata.schema();
+    let price_field = schema.field(columns.price_root);
+    let time_field = schema.field(columns.time_root);
+    if price_field.is_nullable() || time_field.is_nullable() {
+        return None;
+    }
+    let (price, scale) = if let DataType::Decimal128(_, scale) = price_field.data_type() {
+        let scale = u32::try_from(*scale).ok()?;
+        if scale > 28 {
+            return None;
+        }
+        (FastPrice::Decimal128, scale)
+    } else if matches!(price_field.data_type(), DataType::Int64) {
+        (FastPrice::Int64, 0)
+    } else {
+        return None;
+    };
+    if !matches!(
+        time_field.data_type(),
+        DataType::Timestamp(TimeUnit::Nanosecond, _)
+    ) {
+        return None;
+    }
+    if let Some(root) = columns.symbol_root {
+        let expected = option_symbol?;
+        if !constant_symbol(metadata, root, expected) {
+            return None;
+        }
+    }
+    let mut roots = vec![columns.price_root, columns.time_root];
+    roots.sort_unstable();
+    let price_pos = roots.iter().position(|root| *root == columns.price_root)?;
+    let time_pos = roots.iter().position(|root| *root == columns.time_root)?;
+    Some(FastPlan {
+        price,
+        price_pos,
+        time_pos,
+        roots,
+        scale,
+    })
+}
+
+/// Whether the footer proves every row of a required string column equals `expected`.
+fn constant_symbol(metadata: &ArrowReaderMetadata, root: usize, expected: &Symbol) -> bool {
+    let schema = metadata.schema();
+    let field = schema.field(root);
+    if field.is_nullable() || !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+        return false;
+    }
+    let parquet_schema = metadata.parquet_schema();
+    let Some(leaf) = parquet_schema.columns().iter().position(|column| {
+        let parts = column.path().parts();
+        parts.len() == 1 && &parts[0] == field.name()
+    }) else {
+        return false;
+    };
+    let descriptor = parquet_schema.column(leaf);
+    if descriptor.max_def_level() != 0 || descriptor.max_rep_level() != 0 {
+        return false;
+    }
+    let expected = expected.as_str().as_bytes();
+    let row_groups = metadata.metadata().row_groups();
+    if row_groups.is_empty() {
+        return false;
+    }
+    for group in row_groups {
+        if group.num_rows() <= 0 {
+            return false;
+        }
+        let Some(stats) = group.column(leaf).statistics() else {
+            return false;
+        };
+        if stats.physical_type() != parquet::basic::Type::BYTE_ARRAY
+            || !stats.min_is_exact()
+            || !stats.max_is_exact()
+            || stats.min_bytes_opt() != Some(expected)
+            || stats.max_bytes_opt() != Some(expected)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// One file prepared for the direct row-group-to-bars fast path.
+struct FastFile {
+    path: PathBuf,
+    snapshot: FileSnapshot,
+    metadata: ArrowReaderMetadata,
+    plan: FastPlan,
+}
+
+/// One row group's bars before conversion to the public bar shape.
+#[derive(Clone, Copy)]
+struct RawBar {
+    start: i64,
+    end: i64,
+    open: i64,
+    high: i64,
+    low: i64,
+    close: i64,
+    ticks: u64,
+}
+
+/// Bars produced by one row group.
+struct GroupBars {
+    bars: Vec<RawBar>,
+    first_ts: i64,
+    last_ts: i64,
+    count: u64,
+}
+
+/// Aggregate Parquet row groups directly into bars when the files permit it.
+///
+/// `None` means the caller should use the general tick-series path.  This fast
+/// path handles non-nullable Decimal128/Int64 prices and nanosecond timestamps,
+/// a configured symbol proven by footer statistics, sorted non-overlapping row
+/// groups, and clean rows with no skipped values.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear setup/combine flow is clearer than split state"
+)]
+pub(super) fn try_load_bars(
+    paths: &[PathBuf],
+    options: &FileOptions<'_>,
+    symbol: &Symbol,
+    timeframe: Timeframe,
+) -> Result<Option<(Vec<OhlcvBar>, u64)>, SourceError> {
+    let Some(length) = timeframe.to_nanos() else {
+        return Ok(None);
+    };
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let file = File::open(path)
+            .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+        let snapshot = FileSnapshot::of(&file, path)?;
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())
+            .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+        let (columns, option_symbol) = resolve_columns(metadata.schema(), path, options)?;
+        if option_symbol.as_ref() != Some(symbol) {
+            return Ok(None);
+        }
+        let Some(plan) = fast_plan(&metadata, &columns, Some(symbol)) else {
+            return Ok(None);
+        };
+        if metadata.metadata().file_metadata().num_rows() <= 0 {
+            return Ok(None);
+        }
+        files.push(FastFile {
+            path: path.clone(),
+            snapshot,
+            metadata,
+            plan,
+        });
+    }
+    let scale = files.iter().map(|file| file.plan.scale).max().unwrap_or(0);
+    let mut tasks: Vec<(usize, usize)> = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        for rg in 0..file.metadata.metadata().num_row_groups() {
+            tasks.push((index, rg));
+        }
+    }
+    let parts: Vec<Result<Option<GroupBars>, SourceError>> = tasks
+        .par_iter()
+        .map(|&(index, rg)| load_row_group_bars(&files[index], rg, timeframe, length, scale))
+        .collect();
+    let mut raw: Vec<RawBar> = Vec::new();
+    let mut last_ts: Option<i64> = None;
+    for part in parts {
+        let Some(group) = part? else {
+            return Ok(None);
+        };
+        if group.count == 0 {
+            return Ok(None);
+        }
+        if let Some(previous) = last_ts
+            && group.first_ts < previous
+        {
+            return Ok(None);
+        }
+        last_ts = Some(group.last_ts);
+        for bar in group.bars {
+            if let Some(previous) = raw.last_mut()
+                && previous.start == bar.start
+            {
+                previous.high = previous.high.max(bar.high);
+                previous.low = previous.low.min(bar.low);
+                previous.close = bar.close;
+                previous.ticks += bar.ticks;
+                continue;
+            }
+            if let Some(previous) = raw.last()
+                && bar.start < previous.start
+            {
+                return Ok(None);
+            }
+            raw.push(bar);
+        }
+    }
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let mut bars = Vec::with_capacity(raw.len());
+    for bar in raw {
+        let Ok(ts_open) = Timestamp::from_nanosecond(i128::from(bar.start)) else {
+            return Ok(None);
+        };
+        let Ok(ts_close) = Timestamp::from_nanosecond(i128::from(bar.end)) else {
+            return Ok(None);
+        };
+        let mut output = OhlcvBar {
+            symbol: symbol.clone(),
+            open: price_of_mantissa(bar.open, scale),
+            high: price_of_mantissa(bar.high, scale),
+            low: price_of_mantissa(bar.low, scale),
+            close: price_of_mantissa(bar.close, scale),
+            volume: Quantity::zero(),
+            ts_open,
+            ts_close,
+            tick_count: bar.ticks,
+        };
+        normalize_bar(&mut output);
+        bars.push(output);
+    }
+    Ok(Some((bars, 0)))
+}
+
+/// Decode and aggregate one row group directly into raw bars.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the row loop keeps the price and timestamp dispatch together"
+)]
+fn load_row_group_bars(
+    file: &FastFile,
+    rg: usize,
+    timeframe: Timeframe,
+    length: i64,
+    target_scale: u32,
+) -> Result<Option<GroupBars>, SourceError> {
+    let handle = File::open(&file.path)
+        .map_err(|error| SourceError::file(file.path.display(), error.to_string()))?;
+    if !file.snapshot.matches(&handle) {
+        return Ok(None);
+    }
+    let projection = ProjectionMask::roots(
+        file.metadata.parquet_schema(),
+        file.plan.roots.iter().copied(),
+    );
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(handle, file.metadata.clone())
+        .with_row_groups(vec![rg])
+        .with_projection(projection)
+        .build()
+        .map_err(|error| SourceError::file(file.path.display(), error.to_string()))?;
+    let scale_shift = target_scale.saturating_sub(file.plan.scale);
+    let factor = 10i64.checked_pow(scale_shift);
+    let mut bars: Vec<RawBar> = Vec::new();
+    let mut open: Option<RawBar> = None;
+    let mut first_ts = 0i64;
+    let mut last_ts = 0i64;
+    let mut count = 0u64;
+    let mut has_ts = false;
+    for batch in reader {
+        let batch =
+            batch.map_err(|error| SourceError::file(file.path.display(), error.to_string()))?;
+        let num_rows = batch.num_rows();
+        let Some(times) = batch
+            .column(file.plan.time_pos)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+        else {
+            return Ok(None);
+        };
+        match file.plan.price {
+            FastPrice::Decimal128 => {
+                let Some(prices) = batch
+                    .column(file.plan.price_pos)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                else {
+                    return Ok(None);
+                };
+                for row in 0..num_rows {
+                    if prices.is_null(row) || times.is_null(row) {
+                        return Ok(None);
+                    }
+                    let Ok(mantissa) = i64::try_from(prices.value(row)) else {
+                        return Ok(None);
+                    };
+                    if mantissa <= 0 {
+                        return Ok(None);
+                    }
+                    if !push_tick(
+                        &mut bars,
+                        &mut open,
+                        times.value(row),
+                        mantissa,
+                        timeframe,
+                        length,
+                        &mut first_ts,
+                        &mut last_ts,
+                        &mut count,
+                        &mut has_ts,
+                    ) {
+                        return Ok(None);
+                    }
+                }
+            }
+            FastPrice::Int64 => {
+                let Some(prices) = batch
+                    .column(file.plan.price_pos)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                else {
+                    return Ok(None);
+                };
+                for row in 0..num_rows {
+                    if prices.is_null(row) || times.is_null(row) {
+                        return Ok(None);
+                    }
+                    let mantissa = prices.value(row);
+                    if mantissa <= 0 {
+                        return Ok(None);
+                    }
+                    if !push_tick(
+                        &mut bars,
+                        &mut open,
+                        times.value(row),
+                        mantissa,
+                        timeframe,
+                        length,
+                        &mut first_ts,
+                        &mut last_ts,
+                        &mut count,
+                        &mut has_ts,
+                    ) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(last) = open {
+        bars.push(last);
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    if scale_shift > 0 {
+        let Some(factor) = factor else {
+            return Ok(None);
+        };
+        for bar in &mut bars {
+            let (Some(open), Some(high), Some(low), Some(close)) = (
+                bar.open.checked_mul(factor),
+                bar.high.checked_mul(factor),
+                bar.low.checked_mul(factor),
+                bar.close.checked_mul(factor),
+            ) else {
+                return Ok(None);
+            };
+            bar.open = open;
+            bar.high = high;
+            bar.low = low;
+            bar.close = close;
+        }
+    }
+    Ok(Some(GroupBars {
+        bars,
+        first_ts,
+        last_ts,
+        count,
+    }))
+}
+
+/// Fold one valid tick into the open bar, rejecting unsorted input.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the row loop state stays in locals instead of a temporary struct"
+)]
+fn push_tick(
+    bars: &mut Vec<RawBar>,
+    open: &mut Option<RawBar>,
+    ts: i64,
+    mantissa: i64,
+    timeframe: Timeframe,
+    length: i64,
+    first_ts: &mut i64,
+    last_ts: &mut i64,
+    count: &mut u64,
+    has_ts: &mut bool,
+) -> bool {
+    if *has_ts && ts < *last_ts {
+        return false;
+    }
+    if !*has_ts {
+        *first_ts = ts;
+    }
+    *last_ts = ts;
+    *has_ts = true;
+    *count += 1;
+    if let Some(current) = open.as_mut() {
+        if ts < current.start {
+            return false;
+        }
+        if ts < current.end {
+            if mantissa > current.high {
+                current.high = mantissa;
+            }
+            if mantissa < current.low {
+                current.low = mantissa;
+            }
+            current.close = mantissa;
+            current.ticks += 1;
+            return true;
+        }
+    }
+    let Some(start) = timeframe.bucket_start(i128::from(ts)) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(length) else {
+        return false;
+    };
+    if let Some(current) = open.as_mut()
+        && start == current.start
+    {
+        if mantissa > current.high {
+            current.high = mantissa;
+        }
+        if mantissa < current.low {
+            current.low = mantissa;
+        }
+        current.close = mantissa;
+        current.ticks += 1;
+        return true;
+    }
+    if let Some(previous) = open.take() {
+        bars.push(previous);
+    }
+    *open = Some(RawBar {
+        start,
+        end,
+        open: mantissa,
+        high: mantissa,
+        low: mantissa,
+        close: mantissa,
+        ticks: 1,
+    });
+    true
+}
+
+/// Decode one row group into timestamp and price-mantissa columns.
+fn load_row_group_columns(
+    path: &Path,
+    file: File,
+    metadata: &ArrowReaderMetadata,
+    group: RowGroup,
+    plan: &FastPlan,
+) -> Result<Option<ColumnChunk>, SourceError> {
+    let projection = ProjectionMask::roots(metadata.parquet_schema(), plan.roots.iter().copied());
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata.clone())
+        .with_row_groups(vec![group.index])
+        .with_projection(projection)
+        .build()
+        .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+    let mut timestamps = Vec::with_capacity(group.rows);
+    let mut mantissas = Vec::with_capacity(group.rows);
+    for batch in reader {
+        let batch = batch.map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+        let count = batch.num_rows();
+        let Some(times) = batch
+            .column(plan.time_pos)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+        else {
+            return Ok(None);
+        };
+        match plan.price {
+            FastPrice::Decimal128 => {
+                let Some(prices) = batch
+                    .column(plan.price_pos)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                else {
+                    return Ok(None);
+                };
+                for row in 0..count {
+                    if prices.is_null(row) || times.is_null(row) {
+                        return Ok(None);
+                    }
+                    let Ok(mantissa) = i64::try_from(prices.value(row)) else {
+                        return Ok(None);
+                    };
+                    if mantissa <= 0 {
+                        return Ok(None);
+                    }
+                    timestamps.push(times.value(row));
+                    mantissas.push(mantissa);
+                }
+            }
+            FastPrice::Int64 => {
+                let Some(prices) = batch
+                    .column(plan.price_pos)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                else {
+                    return Ok(None);
+                };
+                for row in 0..count {
+                    if prices.is_null(row) || times.is_null(row) {
+                        return Ok(None);
+                    }
+                    let mantissa = prices.value(row);
+                    if mantissa <= 0 {
+                        return Ok(None);
+                    }
+                    timestamps.push(times.value(row));
+                    mantissas.push(mantissa);
+                }
+            }
+        }
+    }
+    Ok(Some(ColumnChunk {
+        timestamps,
+        mantissas,
+    }))
 }
 
 #[cfg(test)]

@@ -39,6 +39,13 @@
 //! merged series: 16 bytes per tick twice, against a `Vec<Tick>` (48 bytes and a
 //! symbol per row) twice before.
 //!
+//! Parquet takes two extra fast paths: a simple required-column schema decodes
+//! straight into `(i64, i64)` columns when footer statistics prove a constant
+//! symbol, and direct bar loads aggregate clean, sorted, disjoint Parquet row
+//! groups straight into bars without building the tick series at all.  Both
+//! fall back to the general path whenever their proofs do not hold, so values,
+//! warnings, skipped counts, and errors stay identical.
+//!
 //! Before any file is opened the read asks the store for the series' tick entry
 //! (see [`crate::cache`]) and the process' session memo (see
 //! [`crate::session`]): a series that was parsed before — by another process, or
@@ -62,7 +69,9 @@ use rust_decimal::Decimal;
 use tracing::warn;
 
 use crate::{
-    TickSource, cache,
+    TickSource,
+    bar::OhlcvBar,
+    cache,
     config::SourceConfig,
     option,
     session::{self, Series},
@@ -70,6 +79,7 @@ use crate::{
     source::SourceError,
     tick::{Symbol, Tick, Timestamp},
     tick_column::{TickColumns, TickSlice},
+    timeframe::Timeframe,
 };
 
 /// Kind name used in a `kind = "..."` config entry.
@@ -630,6 +640,28 @@ fn is_parquet(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("parquet"))
 }
 
+/// Aggregate Parquet file sets straight from row groups into bars when the
+/// files are simple, sorted, and proven to carry the configured symbol.
+///
+/// `None` means the caller should use the general tick-series and aggregation
+/// path.
+pub(crate) fn try_load_bars(
+    config: &SourceConfig,
+    files: &[PathBuf],
+    timeframe: Timeframe,
+) -> Result<Option<(Vec<OhlcvBar>, u64)>, SourceError> {
+    let options = FileOptions::from_config(config)?;
+    let Some(text) = options.symbol else {
+        return Ok(None);
+    };
+    let symbol = Symbol::new(text.to_owned())
+        .map_err(|error| SourceError::invalid_option("symbol", error.to_string()))?;
+    if !files.iter().all(|path| is_parquet(path)) {
+        return Ok(None);
+    }
+    parquet_file::try_load_bars(files, &options, &symbol, timeframe)
+}
+
 /// Parse every source and merge the files into one ordered series.
 ///
 /// Files parse in parallel; the merge is ordered by `(timestamp, file index)`,
@@ -668,6 +700,17 @@ fn read_sources(
 /// A file that produced rows but not one tick is not tick data, and saying so
 /// here names the file: the per-row errors alone read like a corrupt tick file.
 fn load_source(path: &Path, options: &FileOptions<'_>) -> Result<(TickColumns, u64), SourceError> {
+    if is_parquet(path)
+        && let Some(loaded) = parquet_file::try_load_columns(path, options)?
+    {
+        let columns = TickColumns::from_parts(
+            loaded.timestamps,
+            loaded.mantissas,
+            loaded.scale,
+            loaded.symbol,
+        );
+        return Ok((columns, 0));
+    }
     let Loaded {
         rows,
         symbol,
@@ -906,9 +949,15 @@ pub fn count_rows(path: &Path) -> Result<u64, SourceError> {
 mod tests {
     use std::{fs::File, io::Write as _, sync::Arc};
 
-    use arrow_array::{Float64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+    use arrow_array::{
+        BinaryArray, Decimal128Array, Float64Array, RecordBatch, StringArray,
+        TimestampMillisecondArray, TimestampNanosecondArray,
+    };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
-    use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+    use parquet::{
+        arrow::ArrowWriter,
+        file::properties::{EnabledStatistics, WriterProperties},
+    };
 
     use super::*;
     use crate::Config;
@@ -1306,6 +1355,211 @@ mod tests {
     }
 
     #[test]
+    fn a_parquet_file_fast_paths_columns_and_direct_bars() {
+        let scratch = Scratch::new("parquet-fast");
+        let path = scratch.0.join("ticks.parquet");
+        let rows = [
+            ("ES", 100_000i128, 0i64),
+            ("ES", 101_000, 1_000_000_000),
+            ("ES", 102_000, 900_000_000_000),
+            ("ES", 103_000, 901_000_000_000),
+            ("ES", 104_000, 1_800_000_000_000),
+        ];
+        write_parquet_columns(&path, &rows, Some(2));
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\nsymbol = \"ES\"\n",
+            path.display()
+        ))
+        .expect("a parseable config");
+        let ticks = crate::load_ticks_uncached(&config, "ticks").expect("a readable file");
+        assert_eq!(ticks.len(), 5);
+        assert_eq!(ticks.skipped(), 0);
+        assert_eq!(ticks.slice().price_scale(), 3);
+        assert_eq!(ticks.slice().mantissa(0), 100_000);
+        assert_eq!(ticks.slice().mantissa(4), 104_000);
+        assert_eq!(ticks.slice().symbol().map(Symbol::as_str), Some("ES"));
+
+        let options = FileOptions::from_config(&config.sources["ticks"]).expect("valid options");
+        let symbol = Symbol::new("ES").expect("a valid symbol");
+        let direct = parquet_file::try_load_bars(
+            std::slice::from_ref(&path),
+            &options,
+            &symbol,
+            Timeframe::Minutes(15),
+        )
+        .expect("a readable file")
+        .expect("the direct fast path applies");
+        assert_eq!(direct.1, 0);
+        assert_eq!(direct.0.len(), 3);
+        assert_eq!(direct.0[0].tick_count, 2);
+        assert_eq!(direct.0[1].tick_count, 2);
+        assert_eq!(direct.0[2].tick_count, 1);
+
+        let bars = crate::load_bars_uncached(&config, "ticks", Timeframe::Minutes(15))
+            .expect("loadable bars");
+        let expected = crate::aggregate_columns(ticks.slice(), Timeframe::Minutes(15))
+            .expect("aggregatable ticks");
+        assert_eq!(bars.bars, expected);
+        assert_eq!(bars.bars, direct.0);
+        assert_eq!(bars.skipped, 0);
+    }
+
+    #[test]
+    fn a_parquet_fast_path_falls_back_for_invalid_and_unsorted_rows() {
+        let scratch = Scratch::new("parquet-fast-fallback");
+        let path = scratch.0.join("ticks.parquet");
+        let rows = [
+            ("ES", 100_000i128, 0i64),
+            ("ES", -1, 1_000_000_000),
+            ("ES", 102_000, 2_000_000_000),
+            ("ES", 101_000, 1_500_000_000),
+        ];
+        write_parquet_columns(&path, &rows, Some(2));
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\nsymbol = \"ES\"\n",
+            path.display()
+        ))
+        .expect("a parseable config");
+        let options = FileOptions::from_config(&config.sources["ticks"]).expect("valid options");
+        let symbol = Symbol::new("ES").expect("a valid symbol");
+        assert!(
+            parquet_file::try_load_bars(
+                std::slice::from_ref(&path),
+                &options,
+                &symbol,
+                Timeframe::Minutes(1),
+            )
+            .expect("a readable file")
+            .is_none(),
+            "the direct path must reject a skipped and unsorted file"
+        );
+        let bars = crate::load_bars_uncached(&config, "ticks", Timeframe::Minutes(1))
+            .expect("loadable bars");
+        assert_eq!(bars.skipped, 1);
+        assert_eq!(bars.bars.len(), 1);
+        assert_eq!(bars.bars[0].tick_count, 3);
+        assert_eq!(bars.bars[0].open.as_f64(), 100.0);
+        assert_eq!(bars.bars[0].close.as_f64(), 102.0);
+    }
+
+    #[test]
+    fn a_parquet_symbol_mismatch_falls_back_and_is_an_error() {
+        let scratch = Scratch::new("parquet-fast-symbol");
+        let path = scratch.0.join("ticks.parquet");
+        let rows = [
+            ("ES", 100_000i128, 0i64),
+            ("ES", 101_000, 1_000_000_000),
+            ("NQ", 102_000, 2_000_000_000),
+        ];
+        write_parquet_columns(&path, &rows, None);
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\nsymbol = \"ES\"\n",
+            path.display()
+        ))
+        .expect("a parseable config");
+        let error = crate::load_bars_uncached(&config, "ticks", Timeframe::Minutes(1))
+            .expect_err("two instruments are not one series");
+        assert!(error.to_string().contains("does not match"), "{error}");
+    }
+
+    #[test]
+    fn a_parquet_direct_path_merges_disjoint_files_and_falls_back_for_overlap() {
+        let scratch = Scratch::new("parquet-fast-files");
+        let a = scratch.0.join("a.parquet");
+        let b = scratch.0.join("b.parquet");
+        write_parquet_columns(
+            &a,
+            &[("ES", 100_000, 0), ("ES", 101_000, 1_000_000_000)],
+            None,
+        );
+        write_parquet_columns(
+            &b,
+            &[
+                ("ES", 102_000, 2_000_000_000),
+                ("ES", 103_000, 3_000_000_000),
+            ],
+            None,
+        );
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npaths = [\"{}\", \"{}\"]\nsymbol = \"ES\"\n",
+            a.display(),
+            b.display()
+        ))
+        .expect("a parseable config");
+        let options = FileOptions::from_config(&config.sources["ticks"]).expect("valid options");
+        let symbol = Symbol::new("ES").expect("a valid symbol");
+        let files = [a, b.clone()];
+        let direct = parquet_file::try_load_bars(&files, &options, &symbol, Timeframe::Minutes(1))
+            .expect("readable files")
+            .expect("the direct path applies to disjoint files");
+        assert_eq!(direct.0.len(), 1);
+        assert_eq!(direct.0[0].tick_count, 4);
+
+        write_parquet_columns(
+            &b,
+            &[("ES", 102_000, 500_000_000), ("ES", 103_000, 2_000_000_000)],
+            None,
+        );
+        assert!(
+            parquet_file::try_load_bars(&files, &options, &symbol, Timeframe::Minutes(1),)
+                .expect("readable files")
+                .is_none(),
+            "the direct path must fall back when file ranges overlap"
+        );
+        let bars = crate::load_bars_uncached(&config, "ticks", Timeframe::Minutes(1))
+            .expect("loadable bars");
+        assert_eq!(bars.bars.len(), 1);
+        assert_eq!(bars.bars[0].open.as_f64(), 100.0);
+        assert_eq!(bars.bars[0].close.as_f64(), 103.0);
+        assert_eq!(bars.bars[0].tick_count, 4);
+    }
+
+    #[test]
+    fn a_parquet_binary_symbol_still_takes_the_general_path_and_errors() {
+        let scratch = Scratch::new("parquet-fast-binary-symbol");
+        let path = scratch.0.join("ticks.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("symbol", DataType::Binary, false),
+            Field::new("price", DataType::Decimal128(18, 3), false),
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                false,
+            ),
+        ]));
+        let symbols = BinaryArray::from(vec![Some(b"ES".as_slice()), Some(b"ES".as_slice())]);
+        let prices = Decimal128Array::from(vec![100_000i128, 101_000])
+            .with_precision_and_scale(18, 3)
+            .expect("a representable decimal column");
+        let times = TimestampNanosecondArray::from(vec![0i64, 1_000_000_000]);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(symbols), Arc::new(prices), Arc::new(times)],
+        )
+        .expect("a record batch");
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        let file = File::create(&path).expect("a writable parquet file");
+        let mut writer = ArrowWriter::try_new(file, schema, Some(props)).expect("a parquet writer");
+        writer.write(&batch).expect("a written batch");
+        writer.close().expect("a closed writer");
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\nsymbol = \"ES\"\n",
+            path.display()
+        ))
+        .expect("a parseable config");
+        let error = crate::load_bars_uncached(&config, "ticks", Timeframe::Minutes(1))
+            .expect_err("a binary symbol column is not text");
+        assert!(
+            error
+                .to_string()
+                .contains("symbol column is Binary, not a string"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_row_count_reads_the_footer_not_the_rows() {
         let scratch = Scratch::new("count");
         let path = scratch.0.join("ticks.parquet");
@@ -1317,6 +1571,44 @@ mod tests {
             "timestamp,price\n2024-01-01T00:00:00Z,100\n2024-01-01T00:01:00Z,101\n",
         );
         assert_eq!(count_rows(&csv).expect("a readable csv file"), 2);
+    }
+
+    /// A tiny rule-of-three parquet file with decimal prices, nanosecond times,
+    /// and chunk-level statistics for the fast paths.
+    fn write_parquet_columns(path: &Path, rows: &[(&str, i128, i64)], max_rg: Option<usize>) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("price", DataType::Decimal128(18, 3), false),
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                false,
+            ),
+        ]));
+        let symbols =
+            StringArray::from(rows.iter().map(|(symbol, ..)| *symbol).collect::<Vec<_>>());
+        let prices =
+            Decimal128Array::from(rows.iter().map(|(_, price, _)| *price).collect::<Vec<_>>())
+                .with_precision_and_scale(18, 3)
+                .expect("a representable decimal column");
+        let times = TimestampNanosecondArray::from(
+            rows.iter().map(|(_, _, time)| *time).collect::<Vec<_>>(),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(symbols), Arc::new(prices), Arc::new(times)],
+        )
+        .expect("a record batch");
+        let mut props =
+            WriterProperties::builder().set_statistics_enabled(EnabledStatistics::Chunk);
+        if let Some(limit) = max_rg {
+            props = props.set_max_row_group_row_count(Some(limit));
+        }
+        let file = File::create(path).expect("a writable parquet file");
+        let mut writer =
+            ArrowWriter::try_new(file, schema, Some(props.build())).expect("a parquet writer");
+        writer.write(&batch).expect("a written batch");
+        writer.close().expect("a closed writer");
     }
 
     /// A tiny parquet file whose writer cuts a row group every two rows.

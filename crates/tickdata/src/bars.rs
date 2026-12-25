@@ -490,6 +490,8 @@ pub fn load_bars_as_of(
 ///
 /// The direct path: the series is aggregated from ticks, never from a cached rung.
 /// Useful for a one-off read, or on a machine where the cache is not wanted.
+/// Clean, sorted, disjoint Parquet file sets aggregate row groups straight into
+/// bars; everything else uses the general tick-series path.
 ///
 /// # Errors
 ///
@@ -853,6 +855,12 @@ fn load_bars_direct(
                         name: name.to_owned(),
                     })?;
             if source_config.kind == feed::KIND {
+                if let Some(files) = inputs
+                    && let Some((bars, skipped)) =
+                        feed::try_load_bars(source_config, files, timeframe)?
+                {
+                    return Ok(BarSeries { bars, skipped });
+                }
                 let mut source = config.build_source_with_inputs(name, inputs, None)?;
                 let bars = aggregate_source(&mut source, timeframe)?;
                 let skipped = source.skipped();
