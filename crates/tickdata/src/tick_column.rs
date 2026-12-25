@@ -184,6 +184,11 @@ impl TickColumns {
         Self::from_rows(rows, symbol)
     }
 
+    /// Split the columns into their timestamp and price vectors and scale.
+    pub(crate) fn into_parts(self) -> (Vec<i64>, Vec<i64>, u32) {
+        (self.timestamps, self.prices, self.price_scale)
+    }
+
     /// The series as a borrowed slice.
     #[must_use]
     pub fn as_slice(&self) -> TickSlice<'_> {

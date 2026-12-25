@@ -379,6 +379,42 @@ pub fn aggregate_bars(
     Ok(out)
 }
 
+/// One bar being folded from the ticks of its bucket.
+#[derive(Clone, Copy)]
+struct OpenSpan {
+    start: i64,
+    end: i64,
+    open: i64,
+    high: i64,
+    low: i64,
+    close: i64,
+    tick_count: u64,
+    ts_open: Timestamp,
+    ts_close: Timestamp,
+}
+
+/// The price a positive mantissa names at the series scale.
+fn price_of_mantissa(mantissa: i64, scale: u32) -> Price {
+    let decimal = Decimal::try_from_i128_with_scale(i128::from(mantissa), scale)
+        .expect("a positive tick mantissa fits a decimal");
+    Price::new(decimal.normalize()).expect("a positive tick mantissa is a price")
+}
+
+/// Emit one finished span bar.
+fn push_span(bars: &mut Vec<OhlcvBar>, span: OpenSpan, scale: u32, symbol: &Symbol) {
+    bars.push(OhlcvBar {
+        symbol: symbol.clone(),
+        open: price_of_mantissa(span.open, scale),
+        high: price_of_mantissa(span.high, scale),
+        low: price_of_mantissa(span.low, scale),
+        close: price_of_mantissa(span.close, scale),
+        volume: Quantity::zero(),
+        ts_open: span.ts_open,
+        ts_close: span.ts_close,
+        tick_count: span.tick_count,
+    });
+}
+
 /// One contiguous, whole-bucket-aligned tick range folded into bars.
 ///
 /// A tick that lands in a bucket already closed is late and is dropped.
@@ -388,45 +424,72 @@ fn aggregate_span(
     length: i64,
     symbol: &Symbol,
 ) -> Vec<OhlcvBar> {
+    let scale = ticks.price_scale();
+    if scale > Decimal::MAX_SCALE {
+        return Vec::new();
+    }
     let mut bars: Vec<OhlcvBar> = Vec::new();
-    let mut open_bucket: Option<i64> = None;
+    let mut open: Option<OpenSpan> = None;
     for index in 0..ticks.len() {
-        let Some(start) = timeframe.bucket_start(i128::from(ticks.timestamp(index))) else {
+        let nanos = ticks.timestamp(index);
+        let mantissa = ticks.mantissa(index);
+        if let Some(current) = &mut open {
+            if nanos < current.start {
+                continue;
+            }
+            if nanos < current.end {
+                if mantissa <= 0 {
+                    continue;
+                }
+                current.high = current.high.max(mantissa);
+                current.low = current.low.min(mantissa);
+                current.close = mantissa;
+                current.tick_count += 1;
+                continue;
+            }
+        }
+        let Some(start) = timeframe.bucket_start(i128::from(nanos)) else {
             continue;
         };
         let Some(end) = start.checked_add(length) else {
             continue;
         };
-        let Some(price) = ticks.price(index) else {
+        if mantissa <= 0 {
             continue;
-        };
-        match open_bucket {
-            Some(open) if start < open => {} // a late tick
-            Some(open) if start == open => {
-                let bar = bars.last_mut().expect("an open bucket has a bar");
-                bar.high = bar.high.max(price);
-                bar.low = bar.low.min(price);
-                bar.close = price;
-                bar.tick_count += 1;
+        }
+        if let Some(current) = &open {
+            if start < current.start {
+                continue;
             }
-            _ => {
-                let (Ok(ts_open), Ok(ts_close)) = (instant_of(start), instant_of(end)) else {
-                    continue;
-                };
-                bars.push(OhlcvBar {
-                    symbol: symbol.clone(),
-                    open: price,
-                    high: price,
-                    low: price,
-                    close: price,
-                    volume: Quantity::zero(),
-                    ts_open,
-                    ts_close,
-                    tick_count: 1,
-                });
-                open_bucket = Some(start);
+            if start == current.start {
+                let current = open.as_mut().expect("open span exists");
+                current.high = current.high.max(mantissa);
+                current.low = current.low.min(mantissa);
+                current.close = mantissa;
+                current.tick_count += 1;
+                continue;
             }
         }
+        let (Ok(ts_open), Ok(ts_close)) = (instant_of(start), instant_of(end)) else {
+            continue;
+        };
+        if let Some(previous) = open.take() {
+            push_span(&mut bars, previous, scale, symbol);
+        }
+        open = Some(OpenSpan {
+            start,
+            end,
+            open: mantissa,
+            high: mantissa,
+            low: mantissa,
+            close: mantissa,
+            tick_count: 1,
+            ts_open,
+            ts_close,
+        });
+    }
+    if let Some(last) = open {
+        push_span(&mut bars, last, scale, symbol);
     }
     bars
 }
@@ -782,6 +845,21 @@ mod tests {
         assert_eq!(bars.len(), 2);
         assert_eq!(bars[0].ts_open.as_nanosecond(), 0);
         assert_eq!(bars[1].open.as_f64(), 101.0);
+    }
+
+    #[test]
+    fn a_non_positive_mantissa_is_skipped() {
+        let symbol = Symbol::new("ES").expect("a valid symbol");
+        let columns = TickColumns::from_parts(
+            vec![0, 0, 1_000_000_000],
+            vec![100, 0, 101],
+            0,
+            Some(symbol),
+        );
+        let bars = aggregate_columns(columns.as_slice(), Timeframe::Minutes(1)).unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].tick_count, 2);
+        assert_eq!(bars[0].high.as_f64(), 101.0);
     }
 
     #[test]

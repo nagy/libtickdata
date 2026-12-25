@@ -30,12 +30,14 @@
 //!
 //! The read is [`TickColumns`]: two `i64` columns and one price scale for the
 //! whole series, so a file's rows never become a `Vec<Tick>`.  Files parse in
-//! parallel, each is sorted on its own, and the merge folds them by
-//! `(timestamp, file index)` straight into the series' columns — the order a
-//! single stable sort over the concatenation produced.  Every file's columns
-//! exist until the merge starts, so the peak is their sum plus the merged
-//! series: 16 bytes per tick twice, against a `Vec<Tick>` (48 bytes and a symbol
-//! per row) twice before.
+//! parallel — CSV chunks and Parquet row groups decode across the pool — each
+//! is sorted on its own, and the merge folds them by `(timestamp, file index)`
+//! straight into the series' columns — the order a single stable sort over the
+//! concatenation produced.  Files whose sorted ranges are disjoint concatenate
+//! directly; overlapping files merge by cursors or a min-heap.  Every file's
+//! columns exist until the merge starts, so the peak is their sum plus the
+//! merged series: 16 bytes per tick twice, against a `Vec<Tick>` (48 bytes and a
+//! symbol per row) twice before.
 //!
 //! Before any file is opened the read asks the store for the series' tick entry
 //! (see [`crate::cache`]) and the process' session memo (see
@@ -390,6 +392,11 @@ pub(super) enum RowProblem {
 
 /// Fold the instrument a row names into the file's one symbol.
 pub(super) fn fold_row_symbol(symbol: &mut Option<Symbol>, text: &str) -> Result<(), RowProblem> {
+    if let Some(known) = symbol.as_ref()
+        && known.as_str() == text
+    {
+        return Ok(());
+    }
     if text.is_empty() {
         return Err(RowProblem::Skip("symbol is empty".to_owned()));
     }
@@ -649,7 +656,7 @@ fn read_sources(
         skipped += file_skipped;
         columns.push(file_columns);
     }
-    let (timestamps, mantissas, price_scale) = merge_sources(files, &mut columns)?;
+    let (timestamps, mantissas, price_scale) = merge_sources(files, columns)?;
     Ok((
         TickColumns::from_parts(timestamps, mantissas, price_scale, symbol),
         skipped,
@@ -678,39 +685,141 @@ fn load_source(path: &Path, options: &FileOptions<'_>) -> Result<(TickColumns, u
 /// would not fit is refused rather than rounded.
 fn merge_sources(
     paths: &[PathBuf],
-    files: &mut [TickColumns],
+    mut files: Vec<TickColumns>,
 ) -> Result<(Vec<i64>, Vec<i64>, u32), SourceError> {
     let price_scale = files
         .iter()
         .map(TickColumns::price_scale)
         .max()
         .unwrap_or(0);
-    for (file, path) in files.iter_mut().zip(paths) {
-        if !file.rescale_to(price_scale) {
-            return Err(SourceError::file(
-                path.display(),
-                format!(
-                    "a price in this file does not fit an i64 at the series scale {price_scale}, \
-                     which another file's price sets"
-                ),
-            ));
-        }
-        file.sort_by_timestamp();
+    let failures: Vec<Option<SourceError>> = files
+        .par_iter_mut()
+        .zip(paths.par_iter())
+        .map(|(file, path)| {
+            if !file.rescale_to(price_scale) {
+                return Some(SourceError::file(
+                    path.display(),
+                    format!(
+                        "a price in this file does not fit an i64 at the series scale \
+                         {price_scale}, which another file's price sets"
+                    ),
+                ));
+            }
+            file.sort_by_timestamp();
+            None
+        })
+        .collect();
+    if let Some(error) = failures.into_iter().flatten().next() {
+        return Err(error);
+    }
+
+    if files.len() == 1 {
+        let only = files.pop().expect("one file");
+        let (timestamps, mantissas, scale) = only.into_parts();
+        return Ok((timestamps, mantissas, scale));
     }
 
     let total: usize = files.iter().map(TickColumns::len).sum();
+    if files_are_disjoint(&files) {
+        let (timestamps, mantissas) = merge_disjoint(&files, total);
+        return Ok((timestamps, mantissas, price_scale));
+    }
+    let slices: Vec<TickSlice<'_>> = files.iter().map(TickColumns::as_slice).collect();
+    // For a handful of files a cursor scan beats the heap's pop/push per tick;
+    // many files still use the heap so the merge stays O(n log k).
+    let (timestamps, mantissas) = if slices.len() <= 8 {
+        merge_cursors(&slices, total)
+    } else {
+        merge_heap(&slices, total)
+    };
+    Ok((timestamps, mantissas, price_scale))
+}
+
+/// Whether the sorted files' timestamp ranges do not overlap in file order.
+fn files_are_disjoint(files: &[TickColumns]) -> bool {
+    let mut previous_last: Option<i64> = None;
+    for file in files {
+        let slice = file.as_slice();
+        let (Some(first), Some(last)) = (slice.timestamps().first(), slice.timestamps().last())
+        else {
+            continue;
+        };
+        if previous_last.is_some_and(|previous| *first < previous) {
+            return false;
+        }
+        previous_last = Some(*last);
+    }
+    true
+}
+
+/// Concatenate disjoint files in parallel.
+fn merge_disjoint(files: &[TickColumns], total: usize) -> (Vec<i64>, Vec<i64>) {
+    let mut timestamps = vec![0i64; total];
+    let mut mantissas = vec![0i64; total];
+    let mut ts_parts = Vec::with_capacity(files.len());
+    let mut m_parts = Vec::with_capacity(files.len());
+    let mut ts_rest = timestamps.as_mut_slice();
+    let mut m_rest = mantissas.as_mut_slice();
+    for file in files {
+        let len = file.len();
+        let (ts_head, ts_tail) = ts_rest.split_at_mut(len);
+        let (m_head, m_tail) = m_rest.split_at_mut(len);
+        ts_parts.push(ts_head);
+        m_parts.push(m_head);
+        ts_rest = ts_tail;
+        m_rest = m_tail;
+    }
+    ts_parts
+        .par_iter_mut()
+        .zip(m_parts.par_iter_mut())
+        .zip(files.par_iter())
+        .for_each(|((ts_dst, m_dst), file)| {
+            let slice = file.as_slice();
+            copy_columns(ts_dst, m_dst, slice.timestamps(), slice.mantissas());
+        });
+    (timestamps, mantissas)
+}
+
+/// Merge overlapping files by scanning each file's cursor for the next tick.
+fn merge_cursors(slices: &[TickSlice<'_>], total: usize) -> (Vec<i64>, Vec<i64>) {
+    let mut timestamps = Vec::with_capacity(total);
+    let mut mantissas = Vec::with_capacity(total);
+    let mut cursors = vec![0usize; slices.len()];
+    for _ in 0..total {
+        let mut best: Option<(i64, usize)> = None;
+        for (index, slice) in slices.iter().enumerate() {
+            let cursor = cursors[index];
+            if let Some(ts) = slice.timestamps().get(cursor)
+                && best.is_none_or(|(best_ts, _)| *ts < best_ts)
+            {
+                best = Some((*ts, index));
+            }
+        }
+        let Some((ts, index)) = best else {
+            break;
+        };
+        let cursor = cursors[index];
+        timestamps.push(ts);
+        mantissas.push(slices[index].mantissa(cursor));
+        cursors[index] += 1;
+    }
+    (timestamps, mantissas)
+}
+
+/// Merge many overlapping files through a min-heap.
+fn merge_heap(slices: &[TickSlice<'_>], total: usize) -> (Vec<i64>, Vec<i64>) {
     let mut timestamps = Vec::with_capacity(total);
     let mut mantissas = Vec::with_capacity(total);
     // One cursor per file, ordered by the next instant and then by file index.
-    let mut heap: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::with_capacity(files.len());
-    let mut cursors = vec![0usize; files.len()];
-    for (index, file) in files.iter().enumerate() {
-        if let Some(ts) = file.as_slice().timestamps().first() {
+    let mut heap: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::with_capacity(slices.len());
+    let mut cursors = vec![0usize; slices.len()];
+    for (index, slice) in slices.iter().enumerate() {
+        if let Some(ts) = slice.timestamps().first() {
             heap.push(Reverse((*ts, index)));
         }
     }
     while let Some(Reverse((ts, index))) = heap.pop() {
-        let slice = files[index].as_slice();
+        let slice = slices[index];
         timestamps.push(ts);
         mantissas.push(slice.mantissa(cursors[index]));
         cursors[index] += 1;
@@ -718,7 +827,28 @@ fn merge_sources(
             heap.push(Reverse((*next, index)));
         }
     }
-    Ok((timestamps, mantissas, price_scale))
+    (timestamps, mantissas)
+}
+
+/// Smallest column slice worth another rayon split while copying.
+const PAR_COPY_MIN: usize = 1 << 18;
+
+/// Copy one file's columns into its slot in the merged result.
+fn copy_columns(ts_dst: &mut [i64], m_dst: &mut [i64], ts_src: &[i64], m_src: &[i64]) {
+    if ts_src.len() <= PAR_COPY_MIN {
+        ts_dst.copy_from_slice(ts_src);
+        m_dst.copy_from_slice(m_src);
+        return;
+    }
+    let mid = ts_src.len() / 2;
+    let (ts_dst_l, ts_dst_r) = ts_dst.split_at_mut(mid);
+    let (m_dst_l, m_dst_r) = m_dst.split_at_mut(mid);
+    let (ts_src_l, ts_src_r) = ts_src.split_at(mid);
+    let (m_src_l, m_src_r) = m_src.split_at(mid);
+    rayon::join(
+        || copy_columns(ts_dst_l, m_dst_l, ts_src_l, m_src_l),
+        || copy_columns(ts_dst_r, m_dst_r, ts_src_r, m_src_r),
+    );
 }
 
 /// Check a file's instrument against the series', and take it when it is the
@@ -778,7 +908,7 @@ mod tests {
 
     use arrow_array::{Float64Array, RecordBatch, StringArray, TimestampMillisecondArray};
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
-    use parquet::arrow::ArrowWriter;
+    use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 
     use super::*;
     use crate::Config;
@@ -840,6 +970,29 @@ mod tests {
                 .all(|pair| pair[0].timestamp <= pair[1].timestamp)
         );
         assert_eq!(ticks[2].price.as_f64(), 102.0);
+    }
+
+    #[test]
+    fn each_file_sorts_before_the_merge() {
+        let scratch = Scratch::new("sort-before-merge");
+        scratch.write(
+            "a.csv",
+            "timestamp,price\n2024-01-01T00:02:00Z,102\n2024-01-01T00:00:00Z,100\n",
+        );
+        scratch.write("b.csv", "timestamp,price\n2024-01-01T00:01:00Z,101\n");
+        let ticks = read(&format!(
+            "[sources.ticks]\nkind = \"files\"\npaths = [\"{0}/a.csv\", \"{0}/b.csv\"]\nsymbol = \
+             \"ES\"\n",
+            scratch.0.display()
+        ))
+        .expect("a readable file set");
+        assert_eq!(
+            ticks
+                .iter()
+                .map(|tick| tick.price.as_f64())
+                .collect::<Vec<_>>(),
+            vec![100.0, 101.0, 102.0]
+        );
     }
 
     #[test]
@@ -953,6 +1106,94 @@ mod tests {
             error.to_string().contains("one of `path` or `paths`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_parquet_file_reads_every_row_group_in_order() {
+        let scratch = Scratch::new("parquet-groups");
+        let path = scratch.0.join("ticks.parquet");
+        write_parquet_groups(
+            &path,
+            &[
+                ("ES", 0, 100.0),
+                ("ES", 1, -1.0),
+                ("ES", 2, 102.0),
+                ("ES", 3, 103.0),
+                ("ES", 4, 104.0),
+            ],
+        );
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
+            path.display()
+        ))
+        .expect("a parseable config");
+        let mut source = config
+            .build_source("ticks")
+            .expect("a readable parquet file");
+        let ticks: Vec<Tick> = source
+            .by_ref()
+            .collect::<Result<_, _>>()
+            .expect("every row reads");
+        assert_eq!(source.skipped(), 1);
+        assert_eq!(ticks.len(), 4);
+        assert_eq!(
+            ticks
+                .iter()
+                .map(|tick| tick.timestamp.as_millisecond())
+                .collect::<Vec<_>>(),
+            vec![0, 2, 3, 4]
+        );
+        assert_eq!(ticks[3].price.as_f64(), 104.0);
+    }
+
+    #[test]
+    fn a_parquet_symbol_mismatch_across_row_groups_is_an_error() {
+        let scratch = Scratch::new("parquet-symbol-groups");
+        let path = scratch.0.join("ticks.parquet");
+        write_parquet_groups(
+            &path,
+            &[
+                ("ES", 0, 100.0),
+                ("ES", 1, 101.0),
+                ("NQ", 2, 102.0),
+                ("ES", 3, 103.0),
+            ],
+        );
+        let error = read(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
+            path.display()
+        ))
+        .expect_err("two instruments are not one series");
+        assert!(
+            error
+                .to_string()
+                .contains("symbol 'NQ' does not match 'ES'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_rescale_failure_names_the_first_bad_file() {
+        let scratch = Scratch::new("rescale-order");
+        scratch.write(
+            "a.csv",
+            "timestamp,price\n2024-01-01T00:00:00Z,100000000000\n",
+        );
+        scratch.write(
+            "b.csv",
+            "timestamp,price\n2024-01-01T00:00:01Z,1.12345678\n",
+        );
+        scratch.write(
+            "c.csv",
+            "timestamp,price\n2024-01-01T00:00:02Z,200000000000\n",
+        );
+        let error = read(&format!(
+            "[sources.ticks]\nkind = \"files\"\npaths = [\"{0}/a.csv\", \"{0}/b.csv\", \
+             \"{0}/c.csv\"]\nsymbol = \"ES\"\n",
+            scratch.0.display()
+        ))
+        .expect_err("prices overflow at the widest scale");
+        assert!(error.to_string().contains("a.csv"), "{error}");
     }
 
     #[test]
@@ -1076,6 +1317,38 @@ mod tests {
             "timestamp,price\n2024-01-01T00:00:00Z,100\n2024-01-01T00:01:00Z,101\n",
         );
         assert_eq!(count_rows(&csv).expect("a readable csv file"), 2);
+    }
+
+    /// A tiny parquet file whose writer cuts a row group every two rows.
+    fn write_parquet_groups(path: &Path, rows: &[(&str, i64, f64)]) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("price", DataType::Float64, false),
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+        ]));
+        let symbols =
+            StringArray::from(rows.iter().map(|(symbol, ..)| *symbol).collect::<Vec<_>>());
+        let prices =
+            Float64Array::from(rows.iter().map(|(_, _, price)| *price).collect::<Vec<_>>());
+        let times = TimestampMillisecondArray::from(
+            rows.iter().map(|(_, time, _)| *time).collect::<Vec<_>>(),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(symbols), Arc::new(prices), Arc::new(times)],
+        )
+        .expect("a record batch");
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let file = File::create(path).expect("a writable parquet file");
+        let mut writer = ArrowWriter::try_new(file, schema, Some(props)).expect("a parquet writer");
+        writer.write(&batch).expect("a written batch");
+        writer.close().expect("a closed writer");
     }
 
     /// A two-row parquet file: symbol, price, size, side, millisecond time.
