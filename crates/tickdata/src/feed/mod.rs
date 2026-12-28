@@ -41,8 +41,9 @@
 //!
 //! Parquet takes two extra fast paths: a simple required-column schema decodes
 //! straight into `(i64, i64)` columns when footer statistics prove a constant
-//! symbol, and direct bar loads aggregate clean, sorted, disjoint Parquet row
-//! groups straight into bars without building the tick series at all.  Both
+//! symbol (configured, or inferred when the option is absent), and direct bar
+//! loads aggregate clean, sorted, disjoint Parquet row groups straight into bars
+//! without building the tick series at all.  Both
 //! fall back to the general path whenever their proofs do not hold, so values,
 //! warnings, skipped counts, and errors stay identical.  Bar loads run with
 //! tick caching off and write only their own bar entry; explicit tick loads
@@ -671,7 +672,8 @@ fn is_parquet(path: &Path) -> bool {
 }
 
 /// Aggregate Parquet file sets straight from row groups into bars when the
-/// files are simple, sorted, and proven to carry the configured symbol.
+/// files are simple, sorted, and carry one symbol proven constant by footer
+/// statistics, configured or inferred when the option is absent.
 ///
 /// `None` means the caller should use the general tick-series and aggregation
 /// path.
@@ -681,15 +683,14 @@ pub(crate) fn try_load_bars(
     timeframe: Timeframe,
 ) -> Result<Option<(Vec<OhlcvBar>, u64)>, SourceError> {
     let options = FileOptions::from_config(config)?;
-    let Some(text) = options.symbol else {
-        return Ok(None);
-    };
-    let symbol = Symbol::new(text.to_owned())
-        .map_err(|error| SourceError::invalid_option("symbol", error.to_string()))?;
+    if let Some(text) = options.symbol {
+        Symbol::new(text.to_owned())
+            .map_err(|error| SourceError::invalid_option("symbol", error.to_string()))?;
+    }
     if !files.iter().all(|path| is_parquet(path)) {
         return Ok(None);
     }
-    parquet_file::try_load_bars(files, &options, &symbol, timeframe)
+    parquet_file::try_load_bars(files, &options, timeframe)
 }
 
 /// Parse every source and merge the files into one ordered series.
@@ -1410,11 +1411,9 @@ mod tests {
         assert_eq!(ticks.slice().symbol().map(Symbol::as_str), Some("ES"));
 
         let options = FileOptions::from_config(&config.sources["ticks"]).expect("valid options");
-        let symbol = Symbol::new("ES").expect("a valid symbol");
         let direct = parquet_file::try_load_bars(
             std::slice::from_ref(&path),
             &options,
-            &symbol,
             Timeframe::Minutes(15),
         )
         .expect("a readable file")
@@ -1451,6 +1450,67 @@ mod tests {
     }
 
     #[test]
+    fn a_parquet_file_infers_a_constant_symbol_without_the_option() {
+        let scratch = Scratch::new("parquet-infer-symbol");
+        let path = scratch.0.join("ticks.parquet");
+        let rows = [
+            ("ES", 100_000i128, 0i64),
+            ("ES", 101_000, 1_000_000_000),
+            ("ES", 102_000, 2_000_000_000),
+            ("ES", 103_000, 3_000_000_000),
+        ];
+        write_parquet_columns(&path, &rows, Some(2));
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
+            path.display()
+        ))
+        .expect("a parseable config");
+        let ticks = crate::load_ticks_uncached(&config, "ticks").expect("a readable file");
+        assert_eq!(ticks.len(), 4);
+        assert_eq!(ticks.slice().symbol().map(Symbol::as_str), Some("ES"));
+        let expected = crate::aggregate_columns(ticks.slice(), Timeframe::Minutes(1))
+            .expect("aggregatable ticks");
+        let bars = crate::load_bars_uncached(&config, "ticks", Timeframe::Minutes(1))
+            .expect("loadable bars");
+        assert_eq!(bars.bars, expected);
+        assert_eq!(bars.bars[0].symbol.as_str(), "ES");
+        let options = FileOptions::from_config(&config.sources["ticks"]).expect("valid options");
+        let direct = parquet_file::try_load_bars(
+            std::slice::from_ref(&path),
+            &options,
+            Timeframe::Minutes(1),
+        )
+        .expect("a readable file")
+        .expect("the direct fast path infers the symbol");
+        assert_eq!(direct.0, expected);
+    }
+
+    #[test]
+    fn a_parquet_inferred_symbol_mismatch_falls_back_and_errors() {
+        let scratch = Scratch::new("parquet-infer-mismatch");
+        let a = scratch.0.join("a.parquet");
+        let b = scratch.0.join("b.parquet");
+        write_parquet_columns(&a, &[("ES", 100_000, 0)], None);
+        write_parquet_columns(&b, &[("NQ", 101_000, 1_000_000_000)], None);
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npaths = [\"{}\", \"{}\"]\n",
+            a.display(),
+            b.display()
+        ))
+        .expect("a parseable config");
+        let error = crate::load_bars_uncached(&config, "ticks", Timeframe::Minutes(1))
+            .expect_err("two instruments are not one series");
+        assert!(error.to_string().contains("does not match"), "{error}");
+        let options = FileOptions::from_config(&config.sources["ticks"]).expect("valid options");
+        assert!(
+            parquet_file::try_load_bars(&[a, b], &options, Timeframe::Minutes(1))
+                .expect("readable files")
+                .is_none(),
+            "files with different inferred symbols must take the general path"
+        );
+    }
+
+    #[test]
     fn a_parquet_fast_path_falls_back_for_invalid_and_unsorted_rows() {
         let scratch = Scratch::new("parquet-fast-fallback");
         let path = scratch.0.join("ticks.parquet");
@@ -1467,12 +1527,10 @@ mod tests {
         ))
         .expect("a parseable config");
         let options = FileOptions::from_config(&config.sources["ticks"]).expect("valid options");
-        let symbol = Symbol::new("ES").expect("a valid symbol");
         assert!(
             parquet_file::try_load_bars(
                 std::slice::from_ref(&path),
                 &options,
-                &symbol,
                 Timeframe::Minutes(1),
             )
             .expect("a readable file")
@@ -1533,9 +1591,8 @@ mod tests {
         ))
         .expect("a parseable config");
         let options = FileOptions::from_config(&config.sources["ticks"]).expect("valid options");
-        let symbol = Symbol::new("ES").expect("a valid symbol");
         let files = [a, b.clone()];
-        let direct = parquet_file::try_load_bars(&files, &options, &symbol, Timeframe::Minutes(1))
+        let direct = parquet_file::try_load_bars(&files, &options, Timeframe::Minutes(1))
             .expect("readable files")
             .expect("the direct path applies to disjoint files");
         assert_eq!(direct.0.len(), 1);
@@ -1547,7 +1604,7 @@ mod tests {
             None,
         );
         assert!(
-            parquet_file::try_load_bars(&files, &options, &symbol, Timeframe::Minutes(1),)
+            parquet_file::try_load_bars(&files, &options, Timeframe::Minutes(1))
                 .expect("readable files")
                 .is_none(),
             "the direct path must fall back when file ranges overlap"

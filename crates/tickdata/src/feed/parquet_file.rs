@@ -11,9 +11,10 @@
 //! The general row path projects only the price, timestamp, and symbol columns.
 //! A simple required-column schema (non-null `Decimal128`/`Int64` price,
 //! nanosecond timestamp, and a symbol either absent or proven constant by footer
-//! statistics) takes the direct column path; clean, sorted, disjoint files can
-//! go further and aggregate row groups straight into bars.  Both fast paths
-//! fall back to the row path on anything they cannot prove.
+//! statistics, whether configured or inferred) takes the direct column path;
+//! clean, sorted, disjoint files can go further and aggregate row groups straight
+//! into bars.  Both fast paths fall back to the row path on anything they cannot
+//! prove.
 
 use std::{
     fs::File,
@@ -726,6 +727,7 @@ struct FastPlan {
     time_pos: usize,
     roots: Vec<usize>,
     scale: u32,
+    symbol: Symbol,
 }
 
 /// One row group's decoded columns.
@@ -741,7 +743,7 @@ struct ColumnChunk {
 /// fast path does not prove, or a row needs the general skip/warning path.
 /// The fast path requires non-nullable `price` + `timestamp` columns and, when
 /// the file carries a symbol column, footer statistics proving every row's
-/// symbol is the configured one.
+/// symbol is constant (and matches the configured symbol when one is set).
 pub(super) fn try_load_columns(
     path: &Path,
     options: &FileOptions<'_>,
@@ -782,7 +784,7 @@ pub(super) fn try_load_columns(
             timestamps,
             mantissas,
             scale: plan.scale,
-            symbol: option_symbol,
+            symbol: Some(plan.symbol),
         }));
     }
 }
@@ -816,12 +818,17 @@ fn fast_plan(
     ) {
         return None;
     }
-    if let Some(root) = columns.symbol_root {
-        let expected = option_symbol?;
-        if !constant_symbol(metadata, root, expected) {
+    let symbol = if let Some(root) = columns.symbol_root {
+        let found = constant_symbol(metadata, root)?;
+        if let Some(configured) = option_symbol
+            && configured.as_str() != found.as_str()
+        {
             return None;
         }
-    }
+        found
+    } else {
+        option_symbol?.clone()
+    };
     let mut roots = vec![columns.price_root, columns.time_root];
     roots.sort_unstable();
     let price_pos = roots.iter().position(|root| *root == columns.price_root)?;
@@ -832,49 +839,58 @@ fn fast_plan(
         time_pos,
         roots,
         scale,
+        symbol,
     })
 }
 
-/// Whether the footer proves every row of a required string column equals `expected`.
-fn constant_symbol(metadata: &ArrowReaderMetadata, root: usize, expected: &Symbol) -> bool {
+/// Return the symbol the footer proves constant across every row of a required string column.
+fn constant_symbol(metadata: &ArrowReaderMetadata, root: usize) -> Option<Symbol> {
     let schema = metadata.schema();
     let field = schema.field(root);
     if field.is_nullable() || !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
-        return false;
+        return None;
     }
     let parquet_schema = metadata.parquet_schema();
-    let Some(leaf) = parquet_schema.columns().iter().position(|column| {
+    let leaf = parquet_schema.columns().iter().position(|column| {
         let parts = column.path().parts();
         parts.len() == 1 && &parts[0] == field.name()
-    }) else {
-        return false;
-    };
+    })?;
     let descriptor = parquet_schema.column(leaf);
     if descriptor.max_def_level() != 0 || descriptor.max_rep_level() != 0 {
-        return false;
+        return None;
     }
-    let expected = expected.as_str().as_bytes();
     let row_groups = metadata.metadata().row_groups();
     if row_groups.is_empty() {
-        return false;
+        return None;
     }
+    let mut symbol: Option<Symbol> = None;
     for group in row_groups {
         if group.num_rows() <= 0 {
-            return false;
+            return None;
         }
-        let Some(stats) = group.column(leaf).statistics() else {
-            return false;
-        };
+        let stats = group.column(leaf).statistics()?;
         if stats.physical_type() != parquet::basic::Type::BYTE_ARRAY
             || !stats.min_is_exact()
             || !stats.max_is_exact()
-            || stats.min_bytes_opt() != Some(expected)
-            || stats.max_bytes_opt() != Some(expected)
         {
-            return false;
+            return None;
+        }
+        let min = stats.min_bytes_opt()?;
+        let max = stats.max_bytes_opt()?;
+        if min != max {
+            return None;
+        }
+        let text = std::str::from_utf8(min).ok()?.trim();
+        let found = Symbol::new(text).ok()?;
+        if let Some(previous) = &symbol {
+            if previous.as_str() != found.as_str() {
+                return None;
+            }
+        } else {
+            symbol = Some(found);
         }
     }
-    true
+    symbol
 }
 
 /// One file prepared for the direct row-group-to-bars fast path.
@@ -909,8 +925,9 @@ struct GroupBars {
 ///
 /// `None` means the caller should use the general tick-series path.  This fast
 /// path handles non-nullable Decimal128/Int64 prices and nanosecond timestamps,
-/// a configured symbol proven by footer statistics, sorted non-overlapping row
-/// groups, and clean rows with no skipped values.
+/// one symbol proven constant by footer statistics (configured, or inferred
+/// when the option is absent), sorted non-overlapping row groups, and clean rows
+/// with no skipped values.
 #[allow(
     clippy::too_many_lines,
     reason = "one linear setup/combine flow is clearer than split state"
@@ -918,7 +935,6 @@ struct GroupBars {
 pub(super) fn try_load_bars(
     paths: &[PathBuf],
     options: &FileOptions<'_>,
-    symbol: &Symbol,
     timeframe: Timeframe,
 ) -> Result<Option<(Vec<OhlcvBar>, u64)>, SourceError> {
     let Some(length) = timeframe.to_nanos() else {
@@ -928,6 +944,7 @@ pub(super) fn try_load_bars(
         return Ok(None);
     }
     let mut files = Vec::with_capacity(paths.len());
+    let mut symbol: Option<Symbol> = None;
     for path in paths {
         let file = File::open(path)
             .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
@@ -935,14 +952,18 @@ pub(super) fn try_load_bars(
         let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())
             .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
         let (columns, option_symbol) = resolve_columns(metadata.schema(), path, options)?;
-        if option_symbol.as_ref() != Some(symbol) {
-            return Ok(None);
-        }
-        let Some(plan) = fast_plan(&metadata, &columns, Some(symbol)) else {
+        let Some(plan) = fast_plan(&metadata, &columns, option_symbol.as_ref()) else {
             return Ok(None);
         };
         if metadata.metadata().file_metadata().num_rows() <= 0 {
             return Ok(None);
+        }
+        if let Some(known) = &symbol {
+            if known.as_str() != plan.symbol.as_str() {
+                return Ok(None);
+            }
+        } else {
+            symbol = Some(plan.symbol.clone());
         }
         files.push(FastFile {
             path: path.clone(),
@@ -951,6 +972,9 @@ pub(super) fn try_load_bars(
             plan,
         });
     }
+    let Some(symbol) = symbol else {
+        return Ok(None);
+    };
     let scale = files.iter().map(|file| file.plan.scale).max().unwrap_or(0);
     let mut tasks: Vec<(usize, usize)> = Vec::new();
     for (index, file) in files.iter().enumerate() {
