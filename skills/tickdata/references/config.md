@@ -59,7 +59,7 @@ Reads CSV and Parquet files, merges them, and serves one sorted series.
 | `path` | One literal path or glob pattern |
 | `paths` | Array of literal paths or glob patterns |
 | `symbol` | Instrument for files without a symbol column; a file that carries a symbol must agree |
-| `timestamp_unit` | Unit of a bare integer timestamp: `s`, `ms`, `us`, or `ns` (default `ns`) |
+| `timestamp_unit` | Unit of a bare integer timestamp: `s`, `ms`, `us`, or `ns` (default `ns`); long spellings such as `seconds` are accepted |
 
 At least one of `path` or `paths` is required. Globs may use `*`, `?`, and
 `[`. A pattern matching nothing warns; a literal path must name a file. All
@@ -96,9 +96,10 @@ unit is nanoseconds. A bare integer smaller than
 needed.
 
 A row is skipped, never wrapped, when its price is not strictly positive, its
-symbol is empty or contains whitespace, its symbol is missing, or the row is
-otherwise unreadable. A row naming a different symbol fails the read rather
-than being skipped.
+symbol is empty or contains whitespace, a symbol field is missing, or the row
+is otherwise unreadable. A file with neither a symbol column nor a `symbol`
+option is an error. A row naming a different symbol fails the read rather than
+being skipped.
 
 ## Environment variables
 
@@ -109,7 +110,7 @@ than being skipped.
 | `TICKDATA_DEFAULT_SOURCE` | Source used when none is named |
 | `TICKDATA_SOURCE_<NAME>__KIND` | Set or create a source's kind |
 | `TICKDATA_SOURCE_<NAME>__<OPTION>` | Set one source option as a string |
-| `TICKDATA_DIGEST_STORE` | Directory holding content-digest stamps (default `$XDG_CACHE_HOME/tickdata/digest-stamps`) |
+| `TICKDATA_DIGEST_STORE` | Directory holding content-digest stamps (default `$XDG_CACHE_HOME/tickdata/digest-stamps`, else `~/.cache/tickdata/digest-stamps`) |
 | `TICKDATA_DISABLE_CACHE` | Any value disables the cache |
 
 `<NAME>` is the configured source name upper-cased with every non-alphanumeric
@@ -118,8 +119,8 @@ from `<NAME>` by `__`. A source created only by the environment takes the
 lower-cased name, so `TICKDATA_SOURCE_MY_FEED__KIND=demo` creates `my_feed`.
 An environment-defined source with no `KIND` is an error.
 
-`TICKDATA_SOURCES` must name configured sources; a name in it or in
-`TICKDATA_DEFAULT_SOURCE` that resolves to nothing is an error. If two source
-names encode to the same environment segment, an environment variable that
-picks that segment is an error until one is renamed. Environment option values
-are strings and are converted by the source kind.
+`TICKDATA_SOURCES` and `TICKDATA_DEFAULT_SOURCE` accept an exact configured
+name or its upper-cased environment spelling; a name that resolves to nothing
+is an error. If two source names encode to the same environment segment, an
+environment variable that picks that segment is an error until one is renamed.
+Environment option values are strings and are converted by the source kind.

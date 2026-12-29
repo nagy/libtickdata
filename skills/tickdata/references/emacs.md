@@ -16,7 +16,8 @@ the same config, environment overrides, and Nix-store cache as the CLI.
 
 ## API
 
-All functions take an optional trailing `config`, a TOML file path. When nil,
+The configuration-taking functions accept an optional trailing `config`, a TOML
+file path; `tickdata-version` takes none. When `config` is nil,
 `tickdata-config-file` applies, and when that is nil the normal
 `TICKDATA_CONFIG` / XDG / `~/.config` lookup runs.
 

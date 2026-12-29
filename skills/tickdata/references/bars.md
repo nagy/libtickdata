@@ -18,17 +18,22 @@ Zero counts and unknown units are rejected.
 - Seconds through days align to the Unix epoch; weeks align to the Monday after
   it.
 - Empty buckets are dropped; there are no flat placeholder bars.
-- Edge timestamps snap to bucket boundaries; `close_time` is the start of the
-  next bucket, not the last tick's time.
+- `open_time` is the bucket start and `close_time` is the start of the next
+  bucket, not the last tick's time.
+- A stream must be ascending; a tick that lands in an already-closed bucket is
+  late and is dropped. File sources sort first.
 - Decimal prices keep their parsed digits. `f64` sources cross into decimal
-  only at `TICK_SCALE_DP` (8 decimal places).
+  only at `TICK_SCALE_DP` (8 decimal places). Bars rescale values to at least
+  5 decimal places (`BAR_SCALE_DP`) without rounding; output trims trailing
+  zeros.
 - Aggregation is associative over aligned buckets. A larger timeframe built
   from smaller cached rungs equals aggregating the ticks directly.
 
 `load_bars` (used by the CLI and bindings) reuses the largest cached standard
-lower rung that tiles the requested timeframe exactly, then aggregates it up. A cold miss
-aggregates directly and stores only the requested timeframe; it does not
-pre-warm other rungs or write a tick entry. Eligible Parquet file sets aggregate
+lower rung that tiles the requested timeframe exactly, then aggregates it up. A
+cold miss aggregates directly and stores only the requested timeframe; it does
+not pre-warm other rungs or write a tick entry. Parquet file sets that prove a
+simple schema, one constant symbol, and clean sorted disjoint rows aggregate
 straight from row groups into bars.
 
 ## As-of reads

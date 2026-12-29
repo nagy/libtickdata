@@ -19,8 +19,8 @@ tickdata completions <bash|zsh|fish|powershell|elvish>
   `{"name": ..., "kind": ...}` objects.
 - `ticks` streams ticks from the selected source, or stops after `--limit N`.
   JSON is one object per line: `source`, `symbol`, `timestamp`, and `price`
-  (an exact JSON number). Table and CSV use `source,symbol,timestamp,price`
-  with exact decimal prices; the CSV header is `source,symbol,timestamp,price`.
+  (an exact JSON number). Table and CSV use the columns `source`, `symbol`,
+  `timestamp`, and `price` with exact decimal prices.
 - `bars` aggregates one series. `--timeframe` defaults to `1m`. JSON is one
   object per line: `source`, `symbol`, `open_time`, `close_time`, `open`,
   `high`, `low`, `close`, `volume`, and `ticks`. The price and volume fields
@@ -29,8 +29,10 @@ tickdata completions <bash|zsh|fish|powershell|elvish>
   `source,symbol,open_time,close_time,open,high,low,close,volume,ticks`.
 - `extent` reads only cached edges, without decoding the bars. Its JSON object
   has `source`, `open_time`, and `close_time`; table and CSV use the same
-  columns with underscores. A miss exits non-zero with a reason and the
-  `tickdata bars ...` command that populates it.
+  columns with underscores. A miss exits non-zero with a cause-specific
+  message; `CacheDisabled`, `NoKey`, and `NoEntry` name the `tickdata bars ...`
+  command that populates it, while `NoStore` and `UnknownSource` give their own
+  hints.
 - `config` prints the effective configuration, after environment overrides.
   TOML is the default; `--json` prints `sources` and, when selected, a
   `default_source` field. In TOML the selected default appears as a leading
@@ -44,7 +46,7 @@ Default output format for `ticks`, `bars`, and `extent` is table on a terminal
 and CSV when piped. `--format` picks a format explicitly, and `--json` is an
 alias for `--format json`. Table output buffers only its first 256 rows to
 size columns, then streams; a wider value after that can shift later columns.
-Use CSV or JSON for machine parsing. Default timeframe is `1m`.
+Use CSV or JSON for machine parsing.
 
 ## Shell completions
 

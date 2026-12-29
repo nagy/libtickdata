@@ -13,23 +13,26 @@ command; `nix store gc` reclaims entries.
   duration plus its week anchor, so `Weeks(1)` and `Days(7)` are different
   entries.
 - A **tick entry** is the parsed merged series per source, named
-  `tickdata-ticks`, carrying no timeframe. It stores two `i64` columns (timestamp
-  and price mantissa) and one scale for the whole series. It is written by
-  explicit tick loads, not by bar loads; the general tick path can still map an
-  existing entry and aggregate from page cache. A bar load writes only the bar
-  entry it requested, reusing a cached standard lower rung when one tiles the
-  timeframe rather than pre-warming the chain; eligible Parquet file sets aggregate
-  straight from row groups without a tick series.
+  `tickdata-ticks`, carrying no timeframe. It stores the symbol, skipped-row
+  count, two `i64` columns (timestamp and price mantissa), and one scale for the
+  whole series. It is written by explicit tick loads, not by bar loads; the
+  general tick path can still map an existing entry and aggregate from page
+  cache. A bar load writes only the bar entry it requested, reusing a cached
+  standard lower rung when one tiles the timeframe rather than pre-warming the
+  chain; eligible Parquet file sets aggregate straight from row groups without
+  a tick series.
 - A file-backed source's digest covers its name, kind, option table, and the
   content of every file it reads. Globs are expanded once per load so the key
   and the read name the same files. The content digest is memoized in process
   and in a durable stamp store (`TICKDATA_DIGEST_STORE`, a directory; default
-  `$XDG_CACHE_HOME/tickdata/digest-stamps`); a stamp mismatch falls back to a
-  full hash.
+  `$XDG_CACHE_HOME/tickdata/digest-stamps`, else
+  `~/.cache/tickdata/digest-stamps`); a stamp mismatch falls back to a full
+  hash.
 - Inside one process, parsed tick series and bar series are memoized per source
-  and timeframe, validated by content digest or file stamps. Concurrent cold
-  reads of one key coalesce around one loader that yields to rayon while
-  others wait.
+  and timeframe, keyed by source digest when available (otherwise the source
+  definition and expanded paths) and validated by content digest or file
+  stamps. Concurrent cold reads of one key coalesce around one loader that
+  yields to rayon while others wait.
 
 Edits to a source definition or its files change the key, so old entries are
 simply no longer read. An empty series is not cached. A cache read failure is a
@@ -59,6 +62,7 @@ rather than one generic hint:
 | `NoKey` | The source's files cannot be read or hashed |
 | `NoEntry` | No cached entry exists for that source and timeframe |
 
-The CLI error for a miss names the `tickdata bars --source ... --timeframe ...`
+The CLI exits non-zero with a message naming the cause; `CacheDisabled`,
+`NoKey`, and `NoEntry` include the `tickdata bars --source ... --timeframe ...`
 command that populates the entry. The Emacs binding exposes only `nil` on a
 miss, not the reason.
