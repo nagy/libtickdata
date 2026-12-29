@@ -1,9 +1,9 @@
 //! Ticks in the shape a reader wants them: two `i64` columns, never a row
 //! struct.
 //!
-//! A [`Tick`] is a `Symbol` (24 B), an instant, and a decimal price: 48 to 64
-//! bytes for what a reader of a price series actually needs, an ordered
-//! sequence of `(timestamp, price)`.  A price is exact as a [`Decimal`] mantissa
+//! A [`Tick`] is a cheap-to-clone [`Symbol`], an instant, and a decimal price:
+//! what a reader of a price series actually needs, an ordered sequence of
+//! `(timestamp, price)`.  A price is exact as a [`Decimal`] mantissa
 //! plus one scale per series, which is [`TickColumns`]: 16 bytes per tick, and
 //! the series maps straight out of the store (see
 //! [`crate::tick_archive`]).

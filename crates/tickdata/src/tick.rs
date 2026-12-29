@@ -1,5 +1,7 @@
 //! The tick shape shared by every source and every language binding.
 
+use std::sync::Arc;
+
 pub use jiff::Timestamp;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
@@ -42,7 +44,7 @@ pub enum ValueError {
 )]
 #[serde(try_from = "String", into = "String")]
 #[display("{_0}")]
-pub struct Symbol(String);
+pub struct Symbol(Arc<str>);
 
 impl Symbol {
     /// Wrap an instrument identifier.
@@ -55,13 +57,13 @@ impl Symbol {
         if symbol.is_empty() || symbol.chars().any(char::is_whitespace) {
             return Err(ValueError::Symbol(symbol));
         }
-        Ok(Self(symbol))
+        Ok(Self(Arc::from(symbol)))
     }
 
     /// Borrow the identifier.
     #[must_use]
-    pub const fn as_str(&self) -> &str {
-        self.0.as_str()
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
     }
 }
 
@@ -75,7 +77,7 @@ impl TryFrom<String> for Symbol {
 
 impl From<Symbol> for String {
     fn from(symbol: Symbol) -> Self {
-        symbol.0
+        symbol.0.as_ref().to_owned()
     }
 }
 

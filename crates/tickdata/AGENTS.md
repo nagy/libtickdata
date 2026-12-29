@@ -16,6 +16,7 @@ Top-level modules owned here include: `lib.rs` (public facade and re-exports), `
 
 - Public domain types are the crate's own: `Tick`, `OhlcvBar`, `Timeframe`, `Price`, `Quantity`, `Symbol`, `TickColumns`, `TickSlice`. `Decimal` and `Timestamp` are deliberate scalar/instant re-exports, and `toml::Table`/`toml::de::Error` appear at the untyped config seam. A dependency type in a new domain `pub` signature is a regression, not a shortcut.
 - Bar values rescale to at least `BAR_SCALE_DP` (5 places), which only adds digits and never rounds. The shared `f64` crossing and value rules live in `crates/AGENTS.md`; Parquet floats round to `Decimal` at `TICK_SCALE_DP` before `Price::new`.
+- `Symbol` shares one allocation behind an `Arc<str>`, so cloning a tick or symbol is cheap; keep per-tick paths from allocating a symbol copy.
 - Local column details: instants are `i64` nanoseconds; a series naming no instrument cannot be aggregated (`ColumnError::NoSymbol`); the shared `TickColumns`/`TickSlice` widening and one-instrument rules live in `crates/AGENTS.md`.
 
 **Sources and config**
