@@ -23,7 +23,9 @@ use crate::{
     bar::{BarError, OhlcvBar, aggregate, aggregate_bars, aggregate_columns},
     cache,
     config::{Config, ConfigError, SourceConfig},
-    feed, session, shared_load,
+    feed,
+    series_load::{self, SeriesIdentity},
+    session, shared_load,
     source::{SourceError, TickSource},
     tick::Timestamp,
     tick_column::{TickColumns, TickSlice},
@@ -262,75 +264,20 @@ fn load_streaming_ticks(
     digest: Option<&Digest>,
     write_ticks: bool,
 ) -> Result<TickSeries, LoadError> {
-    let identity = source_identity(name, source_config, inputs, digest);
-    let key = identity.as_ref().map(|identity| identity.key.clone());
-    let stamps = identity
-        .as_ref()
-        .map(SourceIdentity::stamps)
-        .unwrap_or_default();
-    if let Some(digest) = digest
-        && let Some(mapped) = cache::try_load_ticks(digest)
-    {
-        let series = Arc::new(session::Series::mapped(mapped));
-        if let Some(key) = key {
-            session::put(key, stamps, Arc::clone(&series));
-        }
-        return Ok(TickSeries::new(series));
-    }
-    let (Some(key), Some(gate)) = (
-        key,
-        identity.as_ref().map(|identity| {
-            let mut gate = Vec::with_capacity(identity.key.len() + 6);
-            gate.extend_from_slice(b"ticks\0");
-            gate.extend_from_slice(&identity.key);
-            gate
-        }),
-    ) else {
+    let Some(identity) = SeriesIdentity::for_source(name, source_config, inputs, digest) else {
         let (columns, skipped) = read_streaming_columns(config, name, inputs, digest, write_ticks)?;
         return Ok(TickSeries::new(Arc::new(session::Series::columns(
             columns, skipped,
         ))));
     };
-    loop {
-        if let Some(series) = session::get(&key, &stamps) {
-            if write_ticks && let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
-                cache::store_ticks(digest, columns, series.skipped());
-            }
-            return Ok(TickSeries::new(series));
-        }
-        let Some(leader) = shared_load::take(gate.clone()) else {
-            shared_load::wait_for_leader();
-            continue;
-        };
-        // Another caller may have published while we waited for the gate.
-        if let Some(series) = session::get(&key, &stamps) {
-            if write_ticks && let (Some(digest), Some(columns)) = (digest, series.own_columns()) {
-                cache::store_ticks(digest, columns, series.skipped());
-            }
-            drop(leader);
-            return Ok(TickSeries::new(series));
-        }
-        match read_streaming_columns(config, name, inputs, digest, write_ticks) {
-            Ok((columns, skipped)) => {
-                let series = if write_ticks
-                    && let Some(digest) = digest
-                    && cache::store_ticks(digest, &columns, skipped)
-                    && let Some(mapped) = cache::try_load_ticks(digest)
-                {
-                    Arc::new(session::Series::mapped(mapped))
-                } else {
-                    Arc::new(session::Series::columns(columns, skipped))
-                };
-                session::put(key, stamps, Arc::clone(&series));
-                drop(leader);
-                return Ok(TickSeries::new(series));
-            }
-            Err(error) => {
-                drop(leader);
-                return Err(error);
-            }
-        }
-    }
+    let series = series_load::load(
+        &identity,
+        digest,
+        write_ticks,
+        |_| true,
+        || read_streaming_columns(config, name, inputs, digest, write_ticks),
+    )?;
+    Ok(TickSeries::new(series))
 }
 
 /// Collect one streaming source's rows into columns.
@@ -576,7 +523,7 @@ struct Prepared<'a> {
     source: &'a SourceConfig,
     inputs: Option<Vec<PathBuf>>,
     digest: Option<Digest>,
-    identity: Option<SourceIdentity>,
+    identity: Option<SeriesIdentity>,
     stamps: Vec<Fingerprint>,
 }
 
@@ -646,7 +593,7 @@ fn prepare_with_digest<'a>(
         };
         (digest, Vec::new())
     };
-    let identity = source_identity(name, source, inputs.as_deref(), digest.as_ref());
+    let identity = SeriesIdentity::for_source(name, source, inputs.as_deref(), digest.as_ref());
     Ok(Prepared {
         source,
         inputs,
@@ -729,59 +676,8 @@ fn rebuild_straddling_bar(
     Ok(bars.into_iter().find(|bar| bar.ts_open == open))
 }
 
-/// The identity an in-process bar memo uses: content digest or, without one,
-/// the source definition, expanded file list and file stamps.
-#[derive(Debug)]
-struct SourceIdentity {
-    key: Vec<u8>,
-    files: Option<Vec<PathBuf>>,
-}
-
-impl SourceIdentity {
-    /// The current file stamps, so a waiter that woke after an edit uses the
-    /// new snapshot instead of overwriting it with a stale stamp.
-    fn stamps(&self) -> Vec<Fingerprint> {
-        self.files.as_deref().map_or_else(Vec::new, cache::stamps)
-    }
-}
-
-/// The memo identity of one source, when its inputs are known.
-fn source_identity(
-    name: &str,
-    source: &SourceConfig,
-    inputs: Option<&[PathBuf]>,
-    digest: Option<&Digest>,
-) -> Option<SourceIdentity> {
-    if source.kind == feed::KIND {
-        let files = inputs?;
-        let mut key = Vec::with_capacity(39);
-        if let Some(digest) = digest {
-            key.extend_from_slice(b"digest\0");
-            key.extend_from_slice(digest.as_bytes());
-        } else {
-            key.extend_from_slice(b"paths\0");
-            key.extend_from_slice(cache::source_path_key(name, source, files).as_bytes());
-        }
-        Some(SourceIdentity {
-            key,
-            files: Some(files.to_vec()),
-        })
-    } else {
-        let mut key = Vec::with_capacity(39);
-        if let Some(digest) = digest {
-            key.extend_from_slice(b"digest\0");
-            key.extend_from_slice(digest.as_bytes());
-        } else {
-            let source_digest = cache::source_digest_with(name, source, None)?;
-            key.extend_from_slice(b"source\0");
-            key.extend_from_slice(source_digest.as_bytes());
-        }
-        Some(SourceIdentity { key, files: None })
-    }
-}
-
-/// The gate key for one bar series, separate from any file-parse gate.
-fn bar_gate(identity: &SourceIdentity, timeframe: Timeframe) -> Vec<u8> {
+/// The gate key for one bar series, separate from any tick-series gate.
+fn bar_gate(identity: &SeriesIdentity, timeframe: Timeframe) -> Vec<u8> {
     let mut gate = Vec::with_capacity(identity.key.len() + 14);
     gate.extend_from_slice(b"bars\0");
     gate.extend_from_slice(&identity.key);
@@ -793,7 +689,7 @@ fn bar_gate(identity: &SourceIdentity, timeframe: Timeframe) -> Vec<u8> {
 /// Return the memoized bar series when it exists, otherwise let one caller
 /// load it while the others yield to rayon and recheck.
 fn memoized_bars(
-    identity: Option<&SourceIdentity>,
+    identity: Option<&SeriesIdentity>,
     timeframe: Timeframe,
     mut load: impl FnMut() -> Result<BarSeries, LoadError>,
     current: impl Fn() -> bool,
@@ -847,7 +743,7 @@ fn load_bars_direct(
     name: &str,
     timeframe: Timeframe,
     inputs: Option<&[PathBuf]>,
-    identity: Option<&SourceIdentity>,
+    identity: Option<&SeriesIdentity>,
 ) -> Result<BarSeries, LoadError> {
     memoized_bars(
         identity,
@@ -890,7 +786,7 @@ fn load_bars_inner(
     timeframe: Timeframe,
     digest: &Digest,
     inputs: Option<&[PathBuf]>,
-    identity: Option<&SourceIdentity>,
+    identity: Option<&SeriesIdentity>,
 ) -> Result<BarSeries, LoadError> {
     memoized_bars(
         identity,
@@ -1339,9 +1235,10 @@ mod tests {
         let config = config();
         let source = &config.sources["demo"];
         let digest = cache::source_digest_with("demo", source, None);
-        let direct = source_identity("demo", source, None, None).expect("a demo identity");
-        let cached =
-            source_identity("demo", source, None, digest.as_ref()).expect("a demo identity");
+        let direct =
+            SeriesIdentity::for_source("demo", source, None, None).expect("a demo identity");
+        let cached = SeriesIdentity::for_source("demo", source, None, digest.as_ref())
+            .expect("a demo identity");
         assert_ne!(
             direct.key, cached.key,
             "a direct load and a chained cached load must not share a memo entry"
@@ -1434,7 +1331,7 @@ mod tests {
             cache::try_load_ticks(&digest).is_some(),
             "load_ticks writes the streaming source's tick entry"
         );
-        let identity = source_identity("demo", source, None, Some(&digest))
+        let identity = SeriesIdentity::for_source("demo", source, None, Some(&digest))
             .expect("a streaming source identity");
         assert!(
             session::get(&identity.key, &identity.stamps()).is_some(),

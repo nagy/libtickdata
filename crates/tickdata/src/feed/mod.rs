@@ -49,10 +49,11 @@
 //! tick caching off and write only their own bar entry; explicit tick loads
 //! still keep the tick cache.
 //!
-//! Before any file is opened the read asks the store for the series' tick entry
-//! (see [`crate::cache`]) and the process' session memo (see
-//! [`crate::session`]): a series that was parsed before — by another process, or
-//! by another call of this one — answers as columns instead of a file read.
+//! The file read hands the shared tick-series loader ([`crate::series_load`]) its
+//! expanded file list, freshness check, and parser; the loader answers from the
+//! store's tick entry (see [`crate::cache`]) or the process' session memo (see
+//! [`crate::session`]) when the series was parsed before, and otherwise runs the
+//! parse under one leader gate.
 
 mod csv_file;
 mod parquet_file;
@@ -77,8 +78,8 @@ use crate::{
     cache,
     config::SourceConfig,
     option,
-    session::{self, Series},
-    shared_load,
+    series_load::{self, SeriesIdentity},
+    session::Series,
     source::SourceError,
     tick::{Symbol, Tick, Timestamp},
     tick_column::{TickColumns, TickSlice},
@@ -206,13 +207,8 @@ impl Iterator for FileSource {
     }
 }
 
-/// The series `files` produce: the store's, the session's, or a fresh parse that
-/// is written back to both when `write_ticks` is set.
-///
-/// The store is asked first when the caller has a digest: it is
-/// content-addressed, so a hit is the content the caller named, while the memo's
-/// stamp comparison is the weaker `(mtime, size)` test.  With the cache off the
-/// memo is the only answer available.
+/// The series `files` produce through the shared tick-series loader, with file
+/// stamps deciding whether a parsed snapshot is still current.
 fn read(
     name: &str,
     config: &SourceConfig,
@@ -221,66 +217,14 @@ fn read(
     digest: Option<&Digest>,
     write_ticks: bool,
 ) -> Result<Arc<Series>, SourceError> {
-    let key = session_key(files, options, digest);
-    let gate = gate_key(&key);
-    loop {
-        let stamps = cache::stamps(files);
-        if let Some(mapped) = digest.and_then(cache::try_load_ticks) {
-            let series = Arc::new(Series::mapped(mapped));
-            if snapshot_matches(name, config, files, digest, &stamps) {
-                session::put(key, stamps, Arc::clone(&series));
-            }
-            return Ok(series);
-        }
-        if let Some(series) = session::get(&key, &stamps) {
-            return Ok(session_hit(
-                name,
-                config,
-                files,
-                digest,
-                &stamps,
-                series,
-                write_ticks,
-            ));
-        }
-        let Some(leader) = shared_load::take(gate.clone()) else {
-            shared_load::wait_for_leader();
-            continue;
-        };
-        // The leader may have published while this caller waited: check again
-        // before parsing the same bytes a second time.
-        loop {
-            let stamps = cache::stamps(files);
-            if let Some(mapped) = digest.and_then(cache::try_load_ticks) {
-                let series = Arc::new(Series::mapped(mapped));
-                if snapshot_matches(name, config, files, digest, &stamps) {
-                    session::put(key, stamps, Arc::clone(&series));
-                }
-                drop(leader);
-                return Ok(series);
-            }
-            if let Some(series) = session::get(&key, &stamps) {
-                let series = session_hit(name, config, files, digest, &stamps, series, write_ticks);
-                drop(leader);
-                return Ok(series);
-            }
-            let (series, current) = parse_and_store(
-                name,
-                config,
-                options,
-                files,
-                digest,
-                &key,
-                stamps,
-                write_ticks,
-            )?;
-            if !current && digest.is_none() {
-                continue;
-            }
-            drop(leader);
-            return Ok(series);
-        }
-    }
+    let identity = SeriesIdentity::for_file(name, config, files, digest);
+    series_load::load(
+        &identity,
+        digest,
+        write_ticks,
+        |stamps| snapshot_matches(name, config, files, digest, stamps),
+        || read_sources(files, options),
+    )
 }
 
 /// Whether the files on disk still name the snapshot the caller asked for.
@@ -295,99 +239,6 @@ fn snapshot_matches(
         || cache::stamps(files) == stamps,
         |expected| cache::source_digest_with(name, config, Some(files)) == Some(*expected),
     )
-}
-
-/// A session hit, writing columns the cache-off parse built to the store when
-/// the caller now has a digest.
-fn session_hit(
-    name: &str,
-    config: &SourceConfig,
-    files: &[PathBuf],
-    digest: Option<&Digest>,
-    stamps: &[Fingerprint],
-    series: Arc<Series>,
-    write_ticks: bool,
-) -> Arc<Series> {
-    if write_ticks
-        && snapshot_matches(name, config, files, digest, stamps)
-        && let (Some(digest), Some(columns)) = (digest, series.own_columns())
-    {
-        cache::store_ticks(digest, columns, series.skipped());
-    }
-    series
-}
-
-/// Parse the files, then serve the series from its own mapping when possible.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the parse context already crosses read and snapshot validation; write_ticks is one \
-              flag"
-)]
-fn parse_and_store(
-    name: &str,
-    config: &SourceConfig,
-    options: &FileOptions<'_>,
-    files: &[PathBuf],
-    digest: Option<&Digest>,
-    key: &[u8],
-    stamps: Vec<Fingerprint>,
-    write_ticks: bool,
-) -> Result<(Arc<Series>, bool), SourceError> {
-    let (columns, skipped) = read_sources(files, options)?;
-    if !snapshot_matches(name, config, files, digest, &stamps) {
-        return Ok((Arc::new(Series::columns(columns, skipped)), false));
-    }
-    // Write the series, then serve it from its own mapping: the buffer the parse
-    // built drops, and the columns become page cache.
-    if write_ticks
-        && let Some(digest) = digest
-        && cache::store_ticks(digest, &columns, skipped)
-        && let Some(mapped) = cache::try_load_ticks(digest)
-    {
-        let series = Arc::new(Series::mapped(mapped));
-        session::put(key.to_vec(), stamps, Arc::clone(&series));
-        return Ok((series, true));
-    }
-    let series = Arc::new(Series::columns(columns, skipped));
-    session::put(key.to_vec(), stamps, Arc::clone(&series));
-    Ok((series, true))
-}
-
-/// The gate key for one file-set parse, separate from any bar-series gate.
-fn gate_key(key: &[u8]) -> Vec<u8> {
-    let mut gate = Vec::with_capacity(key.len() + 6);
-    gate.extend_from_slice(b"parse\0");
-    gate.extend_from_slice(key);
-    gate
-}
-
-/// The memo key of one file set.
-///
-/// A content digest is the identity of every series it can name, so a caller
-/// that has one keys the memo by it and a changed file is a different key.  With
-/// no digest the key is the file list and every option that changes what the
-/// parse produces, and the entry's stamps decide whether it still holds.
-fn session_key(files: &[PathBuf], options: &FileOptions<'_>, digest: Option<&Digest>) -> Vec<u8> {
-    let mut key = Vec::with_capacity(64);
-    if let Some(digest) = digest {
-        key.extend_from_slice(b"digest\0");
-        key.extend_from_slice(digest.as_bytes());
-        return key;
-    }
-    for file in files {
-        key.extend_from_slice(file.as_os_str().as_encoded_bytes());
-        key.push(0);
-    }
-    key.extend_from_slice(b"\0");
-    key.extend_from_slice(options.symbol.unwrap_or_default().as_bytes());
-    key.extend_from_slice(b"\0");
-    key.extend_from_slice(options.timestamp_unit.name().as_bytes());
-    key.push(if options.timestamp_unit_explicit {
-        b'+'
-    } else {
-        b'-'
-    });
-    key
 }
 
 /// The files this config reads, without reading them.
@@ -523,16 +374,6 @@ impl TimestampUnit {
             "us" | "usec" | "microsecond" | "microseconds" => Some(Self::Microsecond),
             "ns" | "nsec" | "nanosecond" | "nanoseconds" => Some(Self::Nanosecond),
             _ => None,
-        }
-    }
-
-    /// The short name the option was written as.
-    pub(super) const fn name(self) -> &'static str {
-        match self {
-            Self::Second => "s",
-            Self::Millisecond => "ms",
-            Self::Microsecond => "us",
-            Self::Nanosecond => "ns",
         }
     }
 

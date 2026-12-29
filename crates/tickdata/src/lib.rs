@@ -50,6 +50,7 @@ mod bar_archive;
 mod cache;
 mod date;
 mod option;
+mod series_load;
 mod session;
 mod shared_load;
 mod tick_archive;
