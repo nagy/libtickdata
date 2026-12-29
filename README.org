@@ -93,6 +93,7 @@ $ tickdata config
 
 On a terminal, tick, bar and extent output is an aligned table with a header; when piped it is CSV.
 ~--format table|csv|json~ picks a format explicitly, and ~--json~ is an alias for ~--format json~, emitting one JSON object per line.
+Tick prices render as exact decimals with trailing zeros trimmed in CSV and table output, and as exact JSON numbers.
 Diagnostics go to stderr and honour ~RUST_LOG~; tick data goes to stdout.
 
 Shell completions are dynamic: ~tickdata completions bash|zsh|fish|powershell|elvish~ prints the registration script, and the shell calls back into ~tickdata~ for subcommands, flags, timeframe presets, and configured source names.

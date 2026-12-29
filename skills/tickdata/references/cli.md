@@ -19,8 +19,8 @@ tickdata completions <bash|zsh|fish|powershell|elvish>
   `{"name": ..., "kind": ...}` objects.
 - `ticks` streams ticks from the selected source, or stops after `--limit N`.
   JSON is one object per line: `source`, `symbol`, `timestamp`, and `price`
-  (a JSON number). Table and CSV use `source,symbol,timestamp,price`; the CSV
-  header is `source,symbol,timestamp,price`.
+  (an exact JSON number). Table and CSV use `source,symbol,timestamp,price`
+  with exact decimal prices; the CSV header is `source,symbol,timestamp,price`.
 - `bars` aggregates one series. `--timeframe` defaults to `1m`. JSON is one
   object per line: `source`, `symbol`, `open_time`, `close_time`, `open`,
   `high`, `low`, `close`, `volume`, and `ticks`. The price and volume fields
@@ -42,7 +42,7 @@ tickdata completions <bash|zsh|fish|powershell|elvish>
 
 Default output format for `ticks`, `bars`, and `extent` is table on a terminal
 and CSV when piped. `--format` picks a format explicitly, and `--json` is an
-alias for `--format json`. Table output buffers only its first 4096 rows to
+alias for `--format json`. Table output buffers only its first 256 rows to
 size columns, then streams; a wider value after that can shift later columns.
 Use CSV or JSON for machine parsing. Default timeframe is `1m`.
 

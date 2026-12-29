@@ -364,11 +364,34 @@ fn read_ticks(
 
     let mut out = buffered_stdout();
     match format {
-        Format::Json => for_each_tick(source.as_mut(), limit, |tick| {
-            serde_json::to_writer(&mut out, &TickOutput::new(&name, tick)).map_err(json_error)?;
-            writeln!(out)?;
-            Ok(())
-        })?,
+        Format::Json => {
+            let source_json = json_string(&name);
+            let mut symbol_json = String::new();
+            let mut last_symbol = String::new();
+            let mut line = String::with_capacity(128);
+            for_each_tick(source.as_mut(), limit, |tick| {
+                if last_symbol.as_str() != tick.symbol.as_str() {
+                    last_symbol.clear();
+                    last_symbol.push_str(tick.symbol.as_str());
+                    symbol_json.clear();
+                    write_json_string(&mut symbol_json, tick.symbol.as_str());
+                }
+                line.clear();
+                line.push_str("{\"source\":");
+                line.push_str(&source_json);
+                line.push_str(",\"symbol\":");
+                line.push_str(&symbol_json);
+                line.push_str(",\"timestamp\":\"");
+                write!(&mut line, "{}", tick.timestamp)
+                    .expect("formatting into a String cannot fail");
+                line.push_str("\",\"price\":");
+                write!(&mut line, "{}", tick.price.value().normalize())
+                    .expect("formatting into a String cannot fail");
+                line.push_str("}\n");
+                out.write_all(line.as_bytes())?;
+                Ok(())
+            })?;
+        }
         Format::Table => {
             let mut table = Table::new(
                 &mut out,
@@ -376,8 +399,12 @@ fn read_ticks(
                 &[Align::Left, Align::Left, Align::Left, Align::Right],
             );
             for_each_tick(source.as_mut(), limit, |tick| {
-                let price = tick.price.as_f64();
-                table.push(&[&name, &tick.symbol, &tick.timestamp, &price])?;
+                table.push(&[
+                    &name,
+                    &tick.symbol,
+                    &tick.timestamp,
+                    &tick.price.value().normalize(),
+                ])?;
                 Ok(())
             })?;
             table.finish()?;
@@ -390,7 +417,7 @@ fn read_ticks(
                     "{name},{},{},{}",
                     tick.symbol.as_str(),
                     tick.timestamp,
-                    tick.price.as_f64(),
+                    tick.price.value().normalize(),
                 )?;
                 Ok(())
             })?;
@@ -644,7 +671,7 @@ struct Table<'a, W: Write> {
 }
 
 /// Rows buffered before the table header and first chunk are written.
-const TABLE_CHUNK_ROWS: usize = 4096;
+const TABLE_CHUNK_ROWS: usize = 256;
 
 const SPACES: &str = "                                                                ";
 
@@ -704,21 +731,35 @@ impl<'a, W: Write> Table<'a, W> {
     fn push_streamed(&mut self, cells: &[&dyn fmt::Display]) {
         let cols = cells.len();
         for (col, &cell) in cells.iter().enumerate() {
-            self.cell.clear();
-            write!(&mut self.cell, "{cell}").expect("formatting into a String cannot fail");
-            let chars = char_count(&self.cell);
-            self.widths[col] = self.widths[col].max(chars);
             if col > 0 {
                 self.scratch.push_str("  ");
             }
-            write_cell(
-                &mut self.scratch,
-                &self.cell,
-                chars,
-                self.widths[col],
-                self.aligns[col],
-                col + 1 == cols,
-            );
+            match self.aligns[col] {
+                Align::Left => {
+                    let start = self.scratch.len();
+                    write!(&mut self.scratch, "{cell}")
+                        .expect("formatting into a String cannot fail");
+                    let chars = char_count(&self.scratch[start..]);
+                    self.widths[col] = self.widths[col].max(chars);
+                    if col + 1 < cols {
+                        let padding = self.widths[col].saturating_sub(chars);
+                        if padding > 0 {
+                            push_spaces(&mut self.scratch, padding);
+                        }
+                    }
+                }
+                Align::Right => {
+                    self.cell.clear();
+                    write!(&mut self.cell, "{cell}").expect("formatting into a String cannot fail");
+                    let chars = char_count(&self.cell);
+                    self.widths[col] = self.widths[col].max(chars);
+                    let padding = self.widths[col].saturating_sub(chars);
+                    if padding > 0 {
+                        push_spaces(&mut self.scratch, padding);
+                    }
+                    self.scratch.push_str(&self.cell);
+                }
+            }
         }
         self.scratch.push('\n');
     }
@@ -889,23 +930,34 @@ struct EffectiveConfig<'a> {
     default_source: Option<&'a str>,
 }
 
-#[derive(Debug, serde::Serialize)]
-struct TickOutput<'a> {
-    source: &'a str,
-    symbol: &'a str,
-    timestamp: tickdata::Timestamp,
-    price: f64,
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    write_json_string(&mut out, text);
+    out
 }
 
-impl<'a> TickOutput<'a> {
-    fn new(source: &'a str, tick: &'a Tick) -> Self {
-        Self {
-            source,
-            symbol: tick.symbol.as_str(),
-            timestamp: tick.timestamp,
-            price: tick.price.as_f64(),
+fn write_json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch < ' ' => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let code = ch as u32;
+                out.push_str("\\u00");
+                out.push(HEX[((code >> 4) & 0xf) as usize] as char);
+                out.push(HEX[(code & 0xf) as usize] as char);
+            }
+            ch => out.push(ch),
         }
     }
+    out.push('"');
 }
 
 /// A writer failure surfaces inside `serde_json::Error`; report it as the I/O
@@ -949,6 +1001,11 @@ mod tests {
     fn default_format_follows_the_terminal() {
         assert!(matches!(default_format(true), Format::Table));
         assert!(matches!(default_format(false), Format::Csv));
+    }
+
+    #[test]
+    fn json_string_escapes_special_characters() {
+        assert_eq!(json_string("a\"b\\c\n\u{1}"), "\"a\\\"b\\\\c\\n\\u0001\"");
     }
 
     #[test]

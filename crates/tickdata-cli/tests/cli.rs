@@ -232,6 +232,59 @@ fn ticks_print_csv_when_stdout_is_not_a_terminal() {
 }
 
 #[test]
+fn ticks_render_exact_decimal_prices() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let source = directory.path().join("ticks.csv");
+    let config = directory.path().join("config.toml");
+    fs::write(
+        &source,
+        "timestamp,price,symbol\n2024-01-01T00:00:00Z,1234567890.123456789,ES\n",
+    )
+    .expect("write ticks");
+    fs::write(
+        &config,
+        format!(
+            "[sources.es]\nkind = \"files\"\npath = \"{}\"\n",
+            source.display()
+        ),
+    )
+    .expect("write config");
+
+    let run = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tickdata"))
+            .arg("--config")
+            .arg(&config)
+            .args(arguments)
+            .env_clear()
+            .output()
+            .expect("run tickdata")
+    };
+
+    let csv = run(&["ticks", "--source", "es", "--format", "csv"]);
+    assert!(
+        csv.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&csv.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&csv.stdout),
+        "source,symbol,timestamp,price\nes,ES,2024-01-01T00:00:00Z,1234567890.123456789\n"
+    );
+
+    let json = run(&["ticks", "--source", "es", "--json"]);
+    assert!(
+        json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&json.stdout),
+        "{\"source\":\"es\",\"symbol\":\"ES\",\"timestamp\":\"2024-01-01T00:00:00Z\",\"price\":\
+         1234567890.123456789}\n"
+    );
+}
+
+#[test]
 fn json_flag_aliases_format_json() {
     let directory = tempfile::tempdir().expect("temp dir");
     let config = directory.path().join("config.toml");
