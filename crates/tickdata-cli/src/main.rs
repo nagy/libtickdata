@@ -8,6 +8,7 @@ mod complete;
 
 use std::{
     collections::BTreeMap,
+    fmt::{self, Write as _},
     io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
@@ -320,9 +321,15 @@ const fn default_format(is_terminal: bool) -> Format {
     }
 }
 
+/// Bulk output buffer; larger than the 8 KiB default to cut write syscalls.
+const OUTPUT_BUFFER_BYTES: usize = 64 * 1024;
+
+fn buffered_stdout() -> io::BufWriter<io::StdoutLock<'static>> {
+    io::BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, io::stdout().lock())
+}
+
 fn list_sources(config: &Config, json: bool) -> Result<(), CliError> {
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let mut out = buffered_stdout();
 
     if json {
         let sources: Vec<SourceSummary<'_>> = config
@@ -355,8 +362,7 @@ fn read_ticks(
     };
     let mut source = config.build_source(&name)?;
 
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let mut out = buffered_stdout();
     match format {
         Format::Json => for_each_tick(source.as_mut(), limit, |tick| {
             serde_json::to_writer(&mut out, &TickOutput::new(&name, tick)).map_err(json_error)?;
@@ -365,19 +371,16 @@ fn read_ticks(
         })?,
         Format::Table => {
             let mut table = Table::new(
+                &mut out,
                 &["SOURCE", "SYMBOL", "TIMESTAMP", "PRICE"],
                 &[Align::Left, Align::Left, Align::Left, Align::Right],
             );
             for_each_tick(source.as_mut(), limit, |tick| {
-                table.push(vec![
-                    name.clone(),
-                    tick.symbol.to_string(),
-                    tick.timestamp.to_string(),
-                    tick.price.as_f64().to_string(),
-                ]);
+                let price = tick.price.as_f64();
+                table.push(&[&name, &tick.symbol, &tick.timestamp, &price])?;
                 Ok(())
             })?;
-            table.write(&mut out)?;
+            table.finish()?;
         }
         Format::Csv => {
             writeln!(out, "source,symbol,timestamp,price")?;
@@ -420,8 +423,7 @@ fn read_extent(
         }
     };
 
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let mut out = buffered_stdout();
     match format {
         Format::Json => {
             serde_json::to_writer(
@@ -437,11 +439,12 @@ fn read_extent(
         }
         Format::Table => {
             let mut table = Table::new(
+                &mut out,
                 &["SOURCE", "OPEN_TIME", "CLOSE_TIME"],
                 &[Align::Left, Align::Left, Align::Left],
             );
-            table.push(vec![name.clone(), open.to_string(), close.to_string()]);
-            table.write(&mut out)?;
+            table.push(&[&name, &open, &close])?;
+            table.finish()?;
         }
         Format::Csv => {
             writeln!(out, "source,open_time,close_time")?;
@@ -499,8 +502,7 @@ fn read_bars(
         tracing::warn!("{} input row(s) skipped", bars.skipped);
     }
 
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let mut out = buffered_stdout();
     match format {
         Format::Json => {
             for bar in &bars {
@@ -510,6 +512,7 @@ fn read_bars(
         }
         Format::Table => {
             let mut table = Table::new(
+                &mut out,
                 &[
                     "SOURCE",
                     "SYMBOL",
@@ -536,20 +539,20 @@ fn read_bars(
                 ],
             );
             for bar in &bars {
-                table.push(vec![
-                    name.clone(),
-                    bar.symbol.to_string(),
-                    bar.ts_open.to_string(),
-                    bar.ts_close.to_string(),
-                    bar.open.value().normalize().to_string(),
-                    bar.high.value().normalize().to_string(),
-                    bar.low.value().normalize().to_string(),
-                    bar.close.value().normalize().to_string(),
-                    bar.volume.value().normalize().to_string(),
-                    bar.tick_count.to_string(),
-                ]);
+                table.push(&[
+                    &name,
+                    &bar.symbol,
+                    &bar.ts_open,
+                    &bar.ts_close,
+                    &bar.open.value().normalize(),
+                    &bar.high.value().normalize(),
+                    &bar.low.value().normalize(),
+                    &bar.close.value().normalize(),
+                    &bar.volume.value().normalize(),
+                    &bar.tick_count,
+                ])?;
             }
-            table.write(&mut out)?;
+            table.finish()?;
         }
         Format::Csv => {
             writeln!(
@@ -584,8 +587,7 @@ fn print_config(config: &Config, json: bool) -> Result<(), CliError> {
         tracing::info!(path = %path.display(), "config file");
     }
 
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let mut out = buffered_stdout();
     if json {
         let effective = EffectiveConfig {
             sources: &config.sources,
@@ -624,66 +626,213 @@ enum Align {
 }
 
 /// A borderless terminal table whose columns are padded to their widest cell.
-struct Table {
+///
+/// The first chunk is buffered to size the columns for the header; later rows
+/// stream through a reusable scratch buffer, with widths only ever growing.
+struct Table<'a, W: Write> {
+    out: &'a mut W,
     headers: Vec<&'static str>,
     aligns: Vec<Align>,
-    rows: Vec<Vec<String>>,
     widths: Vec<usize>,
+    cells: String,
+    cell_ends: Vec<usize>,
+    cell_chars: Vec<usize>,
+    rows: usize,
+    cell: String,
+    scratch: String,
+    header_written: bool,
 }
 
-impl Table {
-    fn new(headers: &[&'static str], aligns: &[Align]) -> Self {
+/// Rows buffered before the table header and first chunk are written.
+const TABLE_CHUNK_ROWS: usize = 4096;
+
+const SPACES: &str = "                                                                ";
+
+impl<'a, W: Write> Table<'a, W> {
+    fn new(out: &'a mut W, headers: &[&'static str], aligns: &[Align]) -> Self {
         debug_assert_eq!(headers.len(), aligns.len());
         Self {
+            out,
             headers: headers.to_vec(),
             aligns: aligns.to_vec(),
-            rows: Vec::new(),
             widths: headers.iter().map(|header| header.len()).collect(),
+            cells: String::new(),
+            cell_ends: Vec::new(),
+            cell_chars: Vec::new(),
+            rows: 0,
+            cell: String::new(),
+            scratch: String::new(),
+            header_written: false,
         }
     }
 
-    fn push(&mut self, cells: Vec<String>) {
+    fn push(&mut self, cells: &[&dyn fmt::Display]) -> Result<(), CliError> {
         debug_assert_eq!(cells.len(), self.headers.len());
-        for (width, cell) in self.widths.iter_mut().zip(&cells) {
-            *width = (*width).max(cell.chars().count());
+        if self.header_written {
+            self.push_streamed(cells);
+            if self.scratch.len() >= OUTPUT_BUFFER_BYTES {
+                self.write_scratch()?;
+            }
+            return Ok(());
         }
-        self.rows.push(cells);
-    }
-
-    fn write(&self, out: &mut impl Write) -> Result<(), CliError> {
-        self.write_row(out, self.headers.iter().copied())?;
-        for row in &self.rows {
-            self.write_row(out, row.iter().map(String::as_str))?;
+        for (width, &cell) in self.widths.iter_mut().zip(cells) {
+            let start = self.cells.len();
+            write!(&mut self.cells, "{cell}").expect("formatting into a String cannot fail");
+            let chars = char_count(&self.cells[start..]);
+            *width = (*width).max(chars);
+            self.cell_chars.push(chars);
+            self.cell_ends.push(self.cells.len());
+        }
+        self.rows += 1;
+        if self.rows >= TABLE_CHUNK_ROWS {
+            self.flush_initial()?;
         }
         Ok(())
     }
 
-    fn write_row<'a>(
-        &self,
-        out: &mut impl Write,
-        cells: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(), CliError> {
-        for (index, (cell, (&width, align))) in cells
-            .into_iter()
-            .zip(self.widths.iter().zip(&self.aligns))
-            .enumerate()
-        {
+    fn finish(mut self) -> Result<(), CliError> {
+        if self.header_written {
+            if !self.scratch.is_empty() {
+                self.write_scratch()?;
+            }
+        } else {
+            self.flush_initial()?;
+        }
+        Ok(())
+    }
+
+    fn push_streamed(&mut self, cells: &[&dyn fmt::Display]) {
+        let cols = cells.len();
+        for (col, &cell) in cells.iter().enumerate() {
+            self.cell.clear();
+            write!(&mut self.cell, "{cell}").expect("formatting into a String cannot fail");
+            let chars = char_count(&self.cell);
+            self.widths[col] = self.widths[col].max(chars);
+            if col > 0 {
+                self.scratch.push_str("  ");
+            }
+            write_cell(
+                &mut self.scratch,
+                &self.cell,
+                chars,
+                self.widths[col],
+                self.aligns[col],
+                col + 1 == cols,
+            );
+        }
+        self.scratch.push('\n');
+    }
+
+    fn flush_initial(&mut self) -> Result<(), CliError> {
+        self.scratch.clear();
+        self.render_header();
+        self.render_rows();
+        self.write_scratch()?;
+        self.cells.clear();
+        self.cell_ends.clear();
+        self.cell_chars.clear();
+        self.rows = 0;
+        self.header_written = true;
+        Ok(())
+    }
+
+    fn write_scratch(&mut self) -> Result<(), CliError> {
+        self.out.write_all(self.scratch.as_bytes())?;
+        self.scratch.clear();
+        Ok(())
+    }
+
+    fn render_header(&mut self) {
+        let Self {
+            scratch,
+            headers,
+            aligns,
+            widths,
+            ..
+        } = self;
+        for (index, header) in headers.iter().enumerate() {
             if index > 0 {
-                write!(out, "  ")?;
+                scratch.push_str("  ");
             }
-            let padding = width.saturating_sub(cell.chars().count());
-            match align {
-                Align::Left => {
-                    write!(out, "{cell}")?;
-                    if index + 1 < self.headers.len() {
-                        write!(out, "{:padding$}", "")?;
-                    }
+            write_cell(
+                scratch,
+                header,
+                char_count(header),
+                widths[index],
+                aligns[index],
+                index + 1 == headers.len(),
+            );
+        }
+        scratch.push('\n');
+    }
+
+    fn render_rows(&mut self) {
+        let Self {
+            scratch,
+            aligns,
+            widths,
+            cells,
+            cell_ends,
+            cell_chars,
+            rows,
+            ..
+        } = self;
+        let cols = widths.len();
+        let mut start = 0;
+        let mut index = 0;
+        for _ in 0..*rows {
+            for col in 0..cols {
+                let end = cell_ends[index];
+                let chars = cell_chars[index];
+                let cell = &cells[start..end];
+                if col > 0 {
+                    scratch.push_str("  ");
                 }
-                Align::Right => write!(out, "{cell:>width$}")?,
+                write_cell(
+                    scratch,
+                    cell,
+                    chars,
+                    widths[col],
+                    aligns[col],
+                    col + 1 == cols,
+                );
+                start = end;
+                index += 1;
+            }
+            scratch.push('\n');
+        }
+    }
+}
+
+fn write_cell(out: &mut String, cell: &str, chars: usize, width: usize, align: Align, last: bool) {
+    let padding = width.saturating_sub(chars);
+    match align {
+        Align::Left => {
+            out.push_str(cell);
+            if !last && padding > 0 {
+                push_spaces(out, padding);
             }
         }
-        writeln!(out)?;
-        Ok(())
+        Align::Right => {
+            push_spaces(out, padding);
+            out.push_str(cell);
+        }
+    }
+}
+
+fn push_spaces(out: &mut String, mut count: usize) {
+    while count > 0 {
+        let chunk = count.min(SPACES.len());
+        out.push_str(&SPACES[..chunk]);
+        count -= chunk;
+    }
+}
+
+fn char_count(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
     }
 }
 
@@ -804,14 +953,34 @@ mod tests {
 
     #[test]
     fn table_aligns_headers_and_numbers() {
-        let mut table = Table::new(&["SOURCE", "PRICE"], &[Align::Left, Align::Right]);
-        table.push(vec!["demo".to_owned(), "100.0".to_owned()]);
-        table.push(vec!["es".to_owned(), "99.25".to_owned()]);
         let mut out = Vec::new();
-        table.write(&mut out).expect("table writes");
+        {
+            let mut table =
+                Table::new(&mut out, &["SOURCE", "PRICE"], &[Align::Left, Align::Right]);
+            table.push(&[&"demo", &"100.0"]).expect("row pushes");
+            table.push(&[&"es", &"99.25"]).expect("row pushes");
+            table.finish().expect("table writes");
+        }
         assert_eq!(
             String::from_utf8(out).expect("utf-8"),
             "SOURCE  PRICE\ndemo    100.0\nes      99.25\n"
         );
+    }
+
+    #[test]
+    fn table_streams_rows_across_chunk_boundaries() {
+        let mut out = Vec::new();
+        {
+            let mut table =
+                Table::new(&mut out, &["SOURCE", "PRICE"], &[Align::Left, Align::Right]);
+            for index in 0..=TABLE_CHUNK_ROWS {
+                let price = format!("{index}");
+                table.push(&[&"demo", &price]).expect("row pushes");
+            }
+            table.finish().expect("table writes");
+        }
+        let rendered = String::from_utf8(out).expect("utf-8");
+        assert_eq!(rendered.lines().count(), TABLE_CHUNK_ROWS + 2);
+        assert!(rendered.starts_with("SOURCE  PRICE\n"));
     }
 }

@@ -42,7 +42,9 @@ tickdata completions <bash|zsh|fish|powershell|elvish>
 
 Default output format for `ticks`, `bars`, and `extent` is table on a terminal
 and CSV when piped. `--format` picks a format explicitly, and `--json` is an
-alias for `--format json`. Default timeframe is `1m`.
+alias for `--format json`. Table output buffers only its first 4096 rows to
+size columns, then streams; a wider value after that can shift later columns.
+Use CSV or JSON for machine parsing. Default timeframe is `1m`.
 
 ## Shell completions
 
