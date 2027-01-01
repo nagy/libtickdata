@@ -62,6 +62,28 @@ const PAR_CSV_MAX_BYTES: usize = 512 << 20;
 /// Smallest chunk worth a worker.
 const PAR_CSV_MIN_CHUNK: usize = 1 << 16;
 
+/// Check the header and that at least one data record exists.
+pub(super) fn probe(path: &Path, options: &FileOptions<'_>) -> Result<(), SourceError> {
+    let file =
+        File::open(path).map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .flexible(true)
+        .from_reader(BufReader::new(file));
+    let headers = reader
+        .headers()
+        .map_err(|error| SourceError::file(path.display(), error.to_string()))?
+        .clone();
+    let Some(columns) = Columns::of(&headers) else {
+        return Err(missing_columns(path, &headers));
+    };
+    file_symbol(path, &columns, options)?;
+    if reader.records().next().is_none() {
+        return Err(super::no_tick_error(path, 0));
+    }
+    Ok(())
+}
+
 /// Read one CSV file.
 pub(super) fn load(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, SourceError> {
     if let Some(loaded) = load_chunked(path, options)? {

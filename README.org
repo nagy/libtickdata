@@ -56,6 +56,8 @@ A timestamp is RFC 3339 or a bare integer in ~timestamp_unit~ (default ~ns~); a 
 
 A price must be positive and a symbol non-empty without whitespace.
 A row that breaks one of those rules or cannot be read is skipped and logged, never fatal.
+A file that is missing, unreadable, has the wrong columns, or yields no tick is skipped with a warning when another configured file loads; a set with no usable file is an error.
+A symbol disagreement across files is always fatal.
 
 #+begin_example
 symbol,price,size,side,timestamp

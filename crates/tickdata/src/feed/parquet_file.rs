@@ -115,6 +115,19 @@ struct SymbolMismatch {
     found: String,
 }
 
+/// Check the footer, schema, and that the file has at least one row.
+pub(super) fn probe(path: &Path, options: &FileOptions<'_>) -> Result<(), SourceError> {
+    let file =
+        File::open(path).map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+    let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())
+        .map_err(|error| SourceError::file(path.display(), error.to_string()))?;
+    let _ = resolve_columns(metadata.schema(), path, options)?;
+    if metadata.metadata().file_metadata().num_rows() <= 0 {
+        return Err(super::no_tick_error(path, 0));
+    }
+    Ok(())
+}
+
 /// Read one Parquet file.
 pub(super) fn load(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, SourceError> {
     loop {

@@ -84,7 +84,9 @@ are read and dropped: a tick is the instant and the price, and bar volume is
 zero.
 
 - **CSV**: the header names the columns. Malformed rows are skipped with a
-  warning and counted. A file with no ticks is an error.
+  warning and counted. A missing, wrong-schema, or zero-row file is skipped with
+  a warning while another configured file loads; a set with no usable file is
+  an error. A symbol disagreement is always fatal.
 - **Parquet**: prices may be `float64`, `int64`, or `decimal128`; timestamps
   may be Arrow timestamps of any unit, or `int64` read in `timestamp_unit`.
   Nulls in required columns, and values that fail validation, are skipped with

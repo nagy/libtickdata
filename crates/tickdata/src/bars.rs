@@ -562,10 +562,11 @@ fn prepare_with_digest<'a>(
         .ok_or_else(|| ConfigError::UnknownSource {
             name: name.to_owned(),
         })?;
-    // The digest and the read must name the same files.  An expansion failure
-    // leaves no list, so the direct path reports it through `build_source`.
+    // The digest and the read must name the same files.  The preflight drops
+    // unusable sources with a warning and keys the effective file list, so a
+    // warm cache hit still warns about a skipped source.
     let inputs: Option<Vec<PathBuf>> = if source.kind == feed::KIND {
-        feed::inputs(source).ok()
+        Some(feed::inputs(source).map_err(|error| LoadError::Config(ConfigError::from(error)))?)
     } else {
         None
     };

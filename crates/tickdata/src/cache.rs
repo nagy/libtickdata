@@ -561,7 +561,7 @@ mod tests {
         std::fs::write(&file, "timestamp,price\n2024-01-01T00:00:00Z,100\n")
             .expect("a written file");
         let config = Config::parse(&format!(
-            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\nsymbol = \"ES\"\n",
             file.display()
         ))
         .expect("a valid config");

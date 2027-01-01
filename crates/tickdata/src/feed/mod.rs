@@ -25,8 +25,11 @@
 //! and bar volume is zero.
 //!
 //! A row that cannot be read is skipped and counted, never fatal: a vendor file
-//! with three broken lines is still a file worth loading.  A file that yields no
-//! tick at all is an error, because it names the file the user has to look at.
+//! with three broken lines is still a file worth loading.  A file that cannot be
+//! read or yields no tick is skipped with a warning when another file in the set
+//! produces ticks; a set with no usable file fails naming one of the files, and a
+//! symbol disagreement is always fatal.  The usability check opens only the
+//! header or footer each read, so the warning repeats even on a warm cache.
 //!
 //! The read is [`TickColumns`]: two `i64` columns and one price scale for the
 //! whole series, so a file's rows never become a `Vec<Tick>`.  Files parse in
@@ -114,12 +117,12 @@ impl FileSource {
     ///
     /// # Errors
     ///
-    /// [`SourceError::InvalidOption`] for an option the kind cannot use, and
-    /// [`SourceError::File`] when a file cannot be read, holds no tick, or
-    /// carries a second instrument.
+    /// [`SourceError::InvalidOption`] for an option the kind cannot use,
+    /// [`SourceError::SymbolMismatch`] when a file carries a second instrument,
+    /// and [`SourceError::File`] when no file in the set is usable.
     pub fn from_config(name: &str, config: &SourceConfig) -> Result<Self, SourceError> {
         let options = FileOptions::from_config(config)?;
-        let files = inputs(config)?;
+        let files = usable_inputs(config, &options)?;
         Self::with_files(name, config, &options, &files, None, false)
     }
 
@@ -241,16 +244,26 @@ fn snapshot_matches(
     )
 }
 
-/// The files this config reads, without reading them.
+/// The files this config reads, filtered to the ones the header/footer probe
+/// accepts.
 ///
 /// The cache keys a source on the bytes its files hold, and it needs that key
-/// before deciding whether to read them at all, so expansion has to stand alone.
+/// before deciding whether to read them at all, so expansion and the cheap
+/// usability probe stand alone.  A rejected file is warned on every call, so a
+/// warm cache hit still reports the source it ignores.
 ///
 /// # Errors
 ///
-/// [`SourceError::InvalidOption`] when no path is configured, a pattern is
-/// invalid, or a literal path names no file.
+/// [`SourceError::InvalidOption`] when no path is configured or a pattern is
+/// invalid, [`SourceError::SymbolMismatch`] when a file disagrees with its
+/// configured symbol, and the first file error when no file is usable.
 pub(crate) fn inputs(config: &SourceConfig) -> Result<Vec<PathBuf>, SourceError> {
+    let options = FileOptions::from_config(config)?;
+    usable_inputs(config, &options)
+}
+
+/// The configured `path`/`paths` patterns, in read order.
+fn input_patterns(config: &SourceConfig) -> Result<Vec<String>, SourceError> {
     let mut patterns = option::strings(config, "paths")?;
     if let Some(single) = option::string(config, "path")? {
         patterns.insert(0, single.to_owned());
@@ -261,7 +274,61 @@ pub(crate) fn inputs(config: &SourceConfig) -> Result<Vec<PathBuf>, SourceError>
             "one of `path` or `paths` is required",
         ));
     }
-    expand(&patterns)
+    Ok(patterns)
+}
+
+/// Expand, probe, and drop unusable files for one read.
+fn usable_inputs(
+    config: &SourceConfig,
+    options: &FileOptions<'_>,
+) -> Result<Vec<PathBuf>, SourceError> {
+    let files = expand(&input_patterns(config)?)?;
+    filter_inputs(files, options)
+}
+
+/// Keep the files whose cheap probe succeeds, warning for each dropped one.
+///
+/// A configuration error or symbol mismatch is fatal; a file-level failure is
+/// dropped so the remaining files still answer the load.  When every file drops,
+/// the first file error is returned, never an empty series.
+fn filter_inputs(
+    files: Vec<PathBuf>,
+    options: &FileOptions<'_>,
+) -> Result<Vec<PathBuf>, SourceError> {
+    let mut kept = Vec::with_capacity(files.len());
+    let mut first_error: Option<SourceError> = None;
+    for path in files {
+        match probe(&path, options) {
+            Ok(()) => kept.push(path),
+            Err(error) => match error {
+                SourceError::File { .. } => {
+                    warn!("skipping price source: {error}");
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                other
+                @ (SourceError::InvalidOption { .. } | SourceError::SymbolMismatch { .. }) => {
+                    return Err(other);
+                }
+            },
+        }
+    }
+    if kept.is_empty() {
+        return Err(first_error.unwrap_or_else(|| {
+            SourceError::invalid_option("path", "no file matched, so there is no tick to read")
+        }));
+    }
+    Ok(kept)
+}
+
+/// Check a file's header or footer without parsing its rows.
+fn probe(path: &Path, options: &FileOptions<'_>) -> Result<(), SourceError> {
+    if is_parquet(path) {
+        parquet_file::probe(path, options)
+    } else {
+        csv_file::probe(path, options)
+    }
 }
 
 /// What one file contributed.
@@ -312,13 +379,7 @@ pub(super) fn fold_row_symbol(symbol: &mut Option<Symbol>, text: &str) -> Result
 
 /// The error a file whose rows name two instruments fails with.
 pub(super) fn symbol_mismatch(path: &Path, expected: Option<&Symbol>, found: &str) -> SourceError {
-    SourceError::file(
-        path.display(),
-        format!(
-            "symbol '{found}' does not match '{}'",
-            expected.map_or("", Symbol::as_str)
-        ),
-    )
+    SourceError::symbol_mismatch(path.display(), expected.map_or("", Symbol::as_str), found)
 }
 
 /// The options a file read needs.
@@ -424,11 +485,12 @@ pub(super) fn warn_small_timestamp(count: i128, unit: TimestampUnit, explicit: b
 /// A path or a glob pattern, expanded into the files it names.
 ///
 /// A pattern with glob metacharacters is expanded and its matches sorted; a
-/// literal path must name a file.  Duplicates across patterns are dropped,
-/// keeping first-seen order.
+/// literal path that is not a readable file is warned and skipped.  Duplicates
+/// across patterns are dropped, keeping first-seen order.
 fn expand(patterns: &[String]) -> Result<Vec<PathBuf>, SourceError> {
     let mut files = Vec::new();
     let mut seen = HashSet::new();
+    let mut first_error: Option<SourceError> = None;
     for pattern in patterns {
         if pattern.is_empty() {
             continue;
@@ -451,10 +513,15 @@ fn expand(patterns: &[String]) -> Result<Vec<PathBuf>, SourceError> {
         } else {
             let path = PathBuf::from(pattern);
             if !path.is_file() {
-                return Err(SourceError::invalid_option(
+                let error = SourceError::invalid_option(
                     "path",
                     format!("{pattern} is not a readable file"),
-                ));
+                );
+                warn!("skipping price source: {error}");
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
             }
             vec![path]
         };
@@ -465,10 +532,9 @@ fn expand(patterns: &[String]) -> Result<Vec<PathBuf>, SourceError> {
         }
     }
     if files.is_empty() {
-        return Err(SourceError::invalid_option(
-            "path",
-            "no file matched, so there is no tick to read",
-        ));
+        return Err(first_error.unwrap_or_else(|| {
+            SourceError::invalid_option("path", "no file matched, so there is no tick to read")
+        }));
     }
     Ok(files)
 }
@@ -476,6 +542,17 @@ fn expand(patterns: &[String]) -> Result<Vec<PathBuf>, SourceError> {
 /// Whether a pattern holds a glob metacharacter.
 fn has_glob_meta(pattern: &str) -> bool {
     pattern.contains(['*', '?', '['])
+}
+
+/// The error a file that produced no tick is skipped with.
+pub(super) fn no_tick_error(path: &Path, skipped: u64) -> SourceError {
+    SourceError::file(
+        path.display(),
+        format!(
+            "no tick in the file ({skipped} row(s) skipped); expected tick columns \
+             price,timestamp and optionally symbol"
+        ),
+    )
 }
 
 /// Read one file, dispatching on its extension.
@@ -486,14 +563,7 @@ fn load(path: &Path, options: &FileOptions<'_>) -> Result<Loaded, SourceError> {
         csv_file::load(path, options)?
     };
     if loaded.rows.is_empty() {
-        return Err(SourceError::file(
-            path.display(),
-            format!(
-                "no tick in the file ({} row(s) skipped); expected tick columns price,timestamp \
-                 and optionally symbol",
-                loaded.skipped
-            ),
-        ));
+        return Err(no_tick_error(path, loaded.skipped));
     }
     if loaded.skipped > 0 {
         warn!(
@@ -531,7 +601,11 @@ pub(crate) fn try_load_bars(
     if !files.iter().all(|path| is_parquet(path)) {
         return Ok(None);
     }
-    parquet_file::try_load_bars(files, &options, timeframe)
+    match parquet_file::try_load_bars(files, &options, timeframe) {
+        Ok(bars) => Ok(bars),
+        Err(SourceError::File { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Parse every source and merge the files into one ordered series.
@@ -548,19 +622,42 @@ fn read_sources(
         .map(|path| load_source(path, options))
         .collect();
     let mut columns = Vec::with_capacity(parsed.len());
+    let mut paths = Vec::with_capacity(parsed.len());
     let mut symbol: Option<Symbol> = None;
     let mut skipped = 0u64;
+    let mut first_error: Option<SourceError> = None;
     for (path, file) in files.iter().zip(parsed) {
-        let (file_columns, file_skipped) = file?;
+        let (file_columns, file_skipped) = match file {
+            Ok(file) => file,
+            Err(error) => match error {
+                SourceError::File { .. } => {
+                    warn!("skipping price source: {error}");
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    continue;
+                }
+                other
+                @ (SourceError::InvalidOption { .. } | SourceError::SymbolMismatch { .. }) => {
+                    return Err(other);
+                }
+            },
+        };
         // Each file already enforced a single symbol for its own rows, so this
         // is the cross-file rule.
         if let Some(found) = file_columns.symbol() {
             ensure_symbol(&mut symbol, found, path)?;
         }
         skipped += file_skipped;
+        paths.push(path.clone());
         columns.push(file_columns);
     }
-    let (timestamps, mantissas, price_scale) = merge_sources(files, columns)?;
+    if columns.is_empty() {
+        return Err(first_error.unwrap_or_else(|| {
+            SourceError::invalid_option("path", "no file matched, so there is no tick to read")
+        }));
+    }
+    let (timestamps, mantissas, price_scale) = merge_sources(&paths, columns)?;
     Ok((
         TickColumns::from_parts(timestamps, mantissas, price_scale, symbol),
         skipped,
@@ -774,14 +871,7 @@ fn ensure_symbol(
     path: &Path,
 ) -> Result<(), SourceError> {
     match expected {
-        Some(known) if known != found => Err(SourceError::file(
-            path.display(),
-            format!(
-                "symbol '{}' does not match '{}'",
-                found.as_str(),
-                known.as_str()
-            ),
-        )),
+        Some(known) if known != found => Err(symbol_mismatch(path, Some(known), found.as_str())),
         Some(_) => Ok(()),
         None => {
             *expected = Some(found.clone());
@@ -997,6 +1087,115 @@ mod tests {
         ))
         .expect_err("a file with no tick row is not a source");
         assert!(error.to_string().contains("no tick in the file"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_file_is_skipped_when_another_file_loads() {
+        let scratch = Scratch::new("empty-sibling");
+        let empty = scratch.write("empty.csv", "timestamp,price,symbol\n");
+        let good = scratch.write(
+            "good.csv",
+            "timestamp,price,symbol\n2024-01-01T00:00:00Z,100,ES\n",
+        );
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npaths = [\"{}\", \"{}\"]\n",
+            empty.display(),
+            good.display()
+        ))
+        .expect("a parseable config");
+        let ticks = crate::load_ticks_uncached(&config, "ticks").expect("a usable sibling loads");
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks.slice().symbol().map(Symbol::as_str), Some("ES"));
+        assert_eq!(
+            inputs(&config.sources["ticks"]).expect("one usable input"),
+            vec![good]
+        );
+    }
+
+    #[test]
+    fn a_wrong_schema_file_is_skipped_when_another_file_loads() {
+        let scratch = Scratch::new("schema-sibling");
+        let bad = scratch.write("bad.csv", "foo,bar\n1,2\n");
+        let good = scratch.write(
+            "good.csv",
+            "timestamp,price,symbol\n2024-01-01T00:00:00Z,100,ES\n",
+        );
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npaths = [\"{}\", \"{}\"]\n",
+            bad.display(),
+            good.display()
+        ))
+        .expect("a parseable config");
+        let ticks = crate::load_ticks_uncached(&config, "ticks").expect("a usable sibling loads");
+        assert_eq!(ticks.len(), 1);
+    }
+
+    #[test]
+    fn a_corrupt_parquet_file_is_skipped_when_another_file_loads() {
+        let scratch = Scratch::new("corrupt-parquet");
+        let bad = scratch.0.join("bad.parquet");
+        std::fs::write(&bad, b"not a parquet file").expect("a written file");
+        let good = scratch.0.join("good.parquet");
+        write_parquet_columns(&good, &[("ES", 100_000, 0)], None);
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npaths = [\"{}\", \"{}\"]\nsymbol = \"ES\"\n",
+            bad.display(),
+            good.display()
+        ))
+        .expect("a parseable config");
+        let bars = crate::load_bars_uncached(&config, "ticks", Timeframe::Minutes(1))
+            .expect("a usable sibling loads");
+        assert_eq!(bars.bars.len(), 1);
+        assert_eq!(bars.bars[0].symbol.as_str(), "ES");
+    }
+
+    #[test]
+    fn a_missing_literal_path_is_skipped_when_another_file_loads() {
+        let scratch = Scratch::new("missing-literal");
+        let missing = scratch.0.join("missing.csv");
+        let good = scratch.write(
+            "good.csv",
+            "timestamp,price,symbol\n2024-01-01T00:00:00Z,100,ES\n",
+        );
+        let error = read(&format!(
+            "[sources.ticks]\nkind = \"files\"\npath = \"{}\"\n",
+            missing.display()
+        ))
+        .expect_err("one missing path is not a source");
+        assert!(error.to_string().contains("not a readable file"), "{error}");
+        let ticks = read(&format!(
+            "[sources.ticks]\nkind = \"files\"\npaths = [\"{}\", \"{}\"]\n",
+            missing.display(),
+            good.display()
+        ))
+        .expect("a usable sibling loads");
+        assert_eq!(ticks.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_parquet_file_is_skipped_and_the_good_file_keeps_direct_bars() {
+        let scratch = Scratch::new("empty-parquet");
+        let good = scratch.0.join("good.parquet");
+        let empty = scratch.0.join("empty.parquet");
+        let rows = [("ES", 100_000i128, 0i64), ("ES", 101_000, 1_000_000_000)];
+        write_parquet_columns(&good, &rows, None);
+        write_empty_parquet(&empty);
+        let config = Config::parse(&format!(
+            "[sources.ticks]\nkind = \"files\"\npaths = [\"{}\", \"{}\"]\nsymbol = \"ES\"\n",
+            good.display(),
+            empty.display()
+        ))
+        .expect("a parseable config");
+        let bars = crate::load_bars_uncached(&config, "ticks", Timeframe::Minutes(1))
+            .expect("the usable file loads");
+        assert_eq!(bars.bars.len(), 1);
+        assert_eq!(bars.bars[0].tick_count, 2);
+        let cached =
+            crate::load_bars(&config, "ticks", Timeframe::Minutes(1)).expect("cached bars load");
+        assert_eq!(cached.bars, bars.bars);
+        let ticks =
+            crate::load_ticks_uncached(&config, "ticks").expect("the usable file's ticks load");
+        assert_eq!(ticks.len(), 2);
     }
 
     #[test]
@@ -1515,6 +1714,22 @@ mod tests {
             "timestamp,price\n2024-01-01T00:00:00Z,100\n2024-01-01T00:01:00Z,101\n",
         );
         assert_eq!(count_rows(&csv).expect("a readable csv file"), 2);
+    }
+
+    /// A zero-row parquet file with the fast-path schema.
+    fn write_empty_parquet(path: &Path) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("price", DataType::Decimal128(18, 3), false),
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                false,
+            ),
+        ]));
+        let file = File::create(path).expect("a writable parquet file");
+        let writer = ArrowWriter::try_new(file, schema, None).expect("a parquet writer");
+        writer.close().expect("a closed writer");
     }
 
     /// A tiny rule-of-three parquet file with decimal prices, nanosecond times,

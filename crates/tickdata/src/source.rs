@@ -51,6 +51,17 @@ pub enum SourceError {
         /// What went wrong.
         message: String,
     },
+
+    /// A file names an instrument other than the series'.
+    #[display("{path}: symbol '{found}' does not match '{expected}'")]
+    SymbolMismatch {
+        /// The file, as the source named it.
+        path: String,
+        /// The instrument the series started with.
+        expected: String,
+        /// The instrument this file carried instead.
+        found: String,
+    },
 }
 
 impl SourceError {
@@ -69,6 +80,20 @@ impl SourceError {
         Self::File {
             path: path.to_string(),
             message: message.into(),
+        }
+    }
+
+    /// Build a [`SourceError::SymbolMismatch`].
+    #[must_use]
+    pub fn symbol_mismatch(
+        path: impl std::fmt::Display,
+        expected: impl Into<String>,
+        found: impl Into<String>,
+    ) -> Self {
+        Self::SymbolMismatch {
+            path: path.to_string(),
+            expected: expected.into(),
+            found: found.into(),
         }
     }
 }
